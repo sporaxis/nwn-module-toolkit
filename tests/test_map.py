@@ -141,7 +141,7 @@ def checks(tmp):
     try:
         rep = h.analyse(mod, out, haks=[hak], nwn_root=groot)
         check("report: map_checks marks the analysis (no 'analyse again' for it)",
-              rep.get("map_checks") == 1 and not [x for x in nwn_update.missing_features(rep) if x["key"] == "map_checks"],
+              rep.get("map_checks") == 2 and not [x for x in nwn_update.missing_features(rep) if x["key"] == "map_checks"],
               rep.get("map_summary"))
         sm = rep.get("map_summary") or {}
         check("report: map summary counts areas and edge links", sm.get("areas") == 8 and sm.get("edge_links") == 2, sm)
@@ -332,6 +332,148 @@ def checks(tmp):
     finally:
         D.release_analysis(c_)
         shutil.rmtree(out3, ignore_errors=True)
+    moved_hak(tmp, mod, hak, groot)
+    hak_areas(tmp, groot)
+    folder_file_deleted(tmp)
+
+
+def _mkdir(d):
+    """Make folder d (and parents); returns d."""
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def hak_areas(tmp, groot):
+    """Areas kept in a hak (the game's premium modules do this) are drawn and checked; an area the hak carries but
+    module.ifo doesn't list is neither (the game never loads it), and a listed area's door can't "find" a waypoint
+    that only the unlisted area has."""
+    mod = _mkdir(os.path.join(tmp, "mod_hakareas")); hd = _mkdir(os.path.join(tmp, "areahak_files"))
+    area(hd, "home", "Home", "tbase", 1, 1, [(0, 0)], flags=1)
+    area(hd, "orphan", "Orphan", "tbase", 1, 1, [(0, 0)], flags=1)
+    w(hd, "home.git", n.write_gff(root("GIT ", **{"Door List": (LST, [door("TO_ORPH", 5.0, 5.0, "WP_ORPH")])})))
+    w(hd, "orphan.git", n.write_gff(root("GIT ", **{"Door List": (LST, [door("ORPH_NOWHERE", 5.0, 5.0, "NO_SUCH_TAG")]),
+                                                   "WaypointList": (LST, [wp("WP_ORPH", 5.0, 5.0)])})))
+    ahak = os.path.join(tmp, "areas.hak")
+    h.pack_hak(hd, ahak)
+    w(mod, "module.ifo", n.write_gff(root("IFO ", Mod_Name=loc("Hak areas"), Mod_Entry_Area=(R, "home"),
+                                          Mod_Area_list=(LST, [st(6, Area_Name=(R, "home"))]),
+                                          Mod_HakList=(LST, [st(8, Mod_Hak=(X, "areas"))]))))
+    a = "map_hakareas"
+    out = os.path.join(D.WORKSPACE, a)
+    try:
+        rep = h.analyse(mod, out, haks=[ahak], nwn_root=groot)
+        d = D.map_data(out)
+        check("hak areas: an area kept in a hak is drawn (from the game's tileset here)",
+              list(d["areas"]) == ["home"] and d["areas"]["home"]["drawn"] == 1, list(d["areas"]))
+        check("hak areas: the page is told which area files the module doesn't list (not drawn, not checked)",
+              d["summary"].get("unlisted_areas") == ["orphan"], d["summary"].get("unlisted_areas"))
+        dm = [c for c in d["checks"] if c["c"] == "dest_missing"]
+        check("hak areas: the listed area's door to a waypoint only an unlisted area has is 'destination missing'",
+              [(c["a"], c["sv"]) for c in dm] == [("home", "error")], dm)
+        iss = [i for i in rep["issues"] if i["category"] == "transition_dest_missing"]
+        check("hak areas: the Issues page agrees, and says nothing about the unlisted area's door",
+              len(iss) == 1 and "ORPH_NOWHERE" not in str(iss), iss)
+    finally:
+        D.release_analysis(a)
+        shutil.rmtree(out, ignore_errors=True)
+
+
+def folder_file_deleted(tmp):
+    """One file deleted from the module folder since the analysis: only that file is passed over - the folder is not
+    called moved, and its other files are still read."""
+    mod = _mkdir(os.path.join(tmp, "mod_fdel"))
+    w(mod, "module.ifo", n.write_gff(root("IFO ", Mod_Name=loc("F"), Mod_Area_list=(LST, []))))
+    w(mod, "mi_a.tga", tga(8, 8, lambda x, y: GREEN))
+    w(mod, "mi_b.tga", tga(8, 8, lambda x, y: RED))
+    a = "map_fdel"
+    out = os.path.join(D.WORKSPACE, a)
+    try:
+        h.analyse(mod, out)
+        os.remove(os.path.join(mod, "mi_a.tga"))
+        db = D.sqlite3.connect(os.path.join(out, "index.sqlite"))
+        res = M.Resources(db)
+        try:
+            got_b = res.read("mi_b", ("tga",))[0]
+            got_a = res.read("mi_a", ("tga",))[0]
+            check("a deleted file: the folder's other files are still read; the folder is 'changed', not 'moved'",
+                  got_b is not None and got_a is None and not res.gone_names and res.changed_names == ["mod_fdel"]
+                  and "mi_a" in res.passed_over, (res.gone_names, res.changed_names))
+            check("... and where() agrees with read() (no copy of the deleted file)", res.where("mi_a", ("tga",)) is None)
+        finally:
+            res.close()
+            db.close()
+    finally:
+        D.release_analysis(a)
+        shutil.rmtree(out, ignore_errors=True)
+
+
+def moved_hak(tmp, mod, hak, groot):
+    """A hak moved or renamed after the analysis (a tester's "the map is broken"): its copies are passed over for the
+    next one - here the base game's tileset tbase - instead of every area of that tileset turning grey as "damaged"."""
+    mod2 = os.path.join(tmp, "mod_shadow"); sd = os.path.join(tmp, "shadowfiles")
+    shutil.copytree(mod, mod2)
+    os.makedirs(sd)
+    # shadow.hak, listed first, carries its own copy of the base game's tileset (as many tileset haks do)
+    w(sd, "tbase.set", set_text("tbase", 1, [("tbase_a01_01", "mi_tbase_floor")]))
+    shadow = os.path.join(tmp, "shadow.hak")
+    h.pack_hak(sd, shadow)
+    names = ["field_w", "field_e", "hills", "cave", "crypt", "lost", "broken", "holey"]
+    w(mod2, "module.ifo", n.write_gff(root("IFO ", Mod_Name=loc("Map test"), Mod_Entry_Area=(R, "field_w"),
+                                           Mod_Area_list=(LST, [st(6, Area_Name=(R, a)) for a in names]),
+                                           Mod_HakList=(LST, [st(8, Mod_Hak=(X, "shadow")), st(8, Mod_Hak=(X, "tiles"))]))))
+    a = "map_moved"
+    out = os.path.join(D.WORKSPACE, a)
+    gone = shadow + ".moved_away"
+    try:
+        h.analyse(mod2, out, haks=[shadow, hak], nwn_root=groot)
+        d0 = D.map_data(out)
+        check("moved hak: before the move the hak's tileset wins and the crypt is drawn",
+              d0["areas"]["crypt"]["drawn"] == 1 and not d0["summary"].get("sources_gone"), d0["summary"])
+        os.rename(shadow, gone)
+        shutil.rmtree(os.path.join(out, "maps"), ignore_errors=True)     # draw afresh, as a later visit would
+        d1 = D.map_data(out)
+        check("moved hak: the base game's copy is used instead - the crypt is still drawn",
+              d1["areas"]["crypt"]["drawn"] == 1, d1["areas"]["crypt"])
+        check("moved hak: no tileset is called damaged because its hak moved",
+              not [c for c in d1["checks"] if c["c"] == "tileset_unreadable"], [c for c in d1["checks"] if c["sv"] == "error"])
+        check("moved hak: the page is told which hak is gone (Analyse again)",
+              d1["summary"].get("sources_gone") == ["shadow.hak"], d1["summary"])
+        sev = {(c["c"], c["a"]): c["sv"] for c in d1["checks"]}
+        check("moved hak: findings about files the moved hak never held stay errors (holey's tiles, lost's tileset)",
+              sev.get(("tile_unknown", "holey")) == "error" and sev.get(("tileset_missing", "lost")) == "error", sev)
+        os.rename(gone, shadow)
+        d2 = D.map_data(out)                                             # not deleted: the saved map must notice
+        check("moved hak put back: the saved map is drawn again, without the note",
+              not d2["summary"].get("sources_gone") and d2["areas"]["crypt"]["drawn"] == 1, d2["summary"])
+        # a hak that is there but isn't a hak any more (damaged, or another file under its name)
+        os.rename(shadow, gone)
+        with open(shadow, "wb") as fh:
+            fh.write(b"HAK V1.0 cut off")
+        d3 = D.map_data(out)
+        check("damaged hak: told apart from a moved one; the next copy is used",
+              d3["summary"].get("sources_damaged") == ["shadow.hak"] and not d3["summary"].get("sources_gone")
+              and d3["areas"]["crypt"]["drawn"] == 1, d3["summary"])
+        # a hak updated since the analysis: there and readable, but without the file the index recorded in it
+        os.remove(shadow)
+        h.pack_hak(_mkdir(os.path.join(tmp, "shadow_empty")), shadow)
+        d4 = D.map_data(out)
+        check("updated hak lacking a recorded file: the next copy is used and the hak is named as changed",
+              d4["summary"].get("sources_changed") == ["shadow.hak"] and d4["areas"]["crypt"]["drawn"] == 1,
+              d4["summary"])
+        os.remove(shadow)
+        mres = M.Resources(D.sqlite3.connect(os.path.join(out, "index.sqlite")), groot)
+        try:
+            check("moved hak: Resources.read falls through to the base game and where() agrees",
+                  mres.read("tbase", ("set",))[0] is not None and mres.where("tbase", ("set",)) == ("base game", "set"),
+                  (mres.where("tbase", ("set",)), mres.gone_names))
+        finally:
+            mres.close()
+            mres.db.close()
+    finally:
+        if os.path.exists(gone):
+            os.rename(gone, shadow)
+        D.release_analysis(a)
+        shutil.rmtree(out, ignore_errors=True)
 
 
 def main():

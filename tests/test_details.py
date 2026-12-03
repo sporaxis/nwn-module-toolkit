@@ -109,15 +109,25 @@ def checks(tmp):
         # the side panel (/api/node) for each kind of object
         d = D.node_details(a, "area:keep")["details"]
         check("panel, area: event scripts listed (empty slots left out)",
-              [(x["event"], x["script"], x["found"]) for x in d["scripts"]] == [("OnEnter", "keep_enter", True)], d["scripts"])
+              [(x["event"], x["script"], x["found"]) for x in d["scripts"]] == [("OnEnter", "keep_enter", "module")], d["scripts"])
         check("panel, area: variables and properties", len(d["variables"]) == 3 and
               any(p_[1] == "Wind" for p_ in d["props"]), d)
         d = D.node_details(a, "inst:keep:Creature List[0]")["details"]
         ev = {x["event"]: x for x in d["scripts"]}
         check("panel, placed creature: Script* fields named as the toolset does (OnHeartbeat, OnPerception)",
               set(ev) == {"OnHeartbeat", "OnPerception"} and ev["OnPerception"]["field"] == "ScriptOnNotice", d["scripts"])
-        check("panel, placed creature: a script that doesn't exist is flagged", ev["OnPerception"]["found"] is False and
-              ev["OnHeartbeat"]["found"] is True, ev)
+        check("panel, placed creature: a script that doesn't exist is flagged", ev["OnPerception"]["found"] == "" and
+              ev["OnHeartbeat"]["found"] == "module", ev)
+        # the base game is not indexed file by file: its scripts are found through base_resources (a tester saw
+        # x2_def_* "not found" on a creature's panel, 2026-11-09)
+        import sqlite3 as _sq
+        import nwn_analysis as _NA
+        bdb = _sq.connect(":memory:")
+        bdb.execute("CREATE TABLE base_resources(name TEXT PRIMARY KEY)")
+        bdb.executemany("INSERT INTO base_resources VALUES (?)", [("x2_def_spawn.ncs",), ("nw_c2_default1.nss",)])
+        check("panel: the game's own scripts are 'base', an unknown one '' (no base table: '')",
+              [_NA._script_found(None, x, bdb) for x in ("x2_def_spawn", "NW_C2_DEFAULT1", "zz_none")] == ["base", "base", ""]
+              and _NA._script_found(None, "x2_def_spawn", _sq.connect(":memory:")) == "")
         check("panel, placed creature: its own Variables (not the blueprint's)",
               [(v["name"], str(v["value"])) for v in d["variables"]] == [("POST", "gate"), ("ALERT", "2")], d["variables"])
         check("panel, placed creature: lists shown as counts, plain settings as properties",

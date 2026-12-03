@@ -49,18 +49,30 @@ def mask_libs(text):
     return _LIB_NAMES.sub("'*'", t) if t.startswith("calls ") else t
 
 
+# ". Found elsewhere: ..." (nwn_analysis.add_found_elsewhere, missing blueprints) is always the END of a detail and
+# says where a builder may still have the file - on this PC, today. It is not part of what the issue is: a by-design
+# tick must still match when a backup copy is deleted, and a build's audit must not call the issue new because the
+# clean build's folder has other neighbours (an adversarial pass: a no-op build FAILed on it).
+ELSEWHERE_TAIL = re.compile(r"\. Found elsewhere: .*$", re.S)
+
+
+def without_elsewhere(text):
+    """text without its ". Found elsewhere: ..." tail (unchanged when it has none). Never raises."""
+    return ELSEWHERE_TAIL.sub("", str(text or ""))
+
+
 def issue_sig(detail):
     """The issue's detail with every number masked, up to "; used by " when it has one: an accepted issue counts again
     only if its text changes in another way after a re-analysis (the Issues page and nwn_facts use the same rule).
     The list of users is left out so that accepting a missing script covers every object that names it, including
     ones added later (a tester leaves OnConversation names a script that doesn't exist on purpose, on dozens of NPCs).
     A stored signature is cut the same way, so ones saved before this rule still match (sig_matches)."""
-    return re.sub(r"\d+", "#", mask_libs(str(detail or "").split("; used by ")[0]))
+    return re.sub(r"\d+", "#", mask_libs(without_elsewhere(detail).split("; used by ")[0]))
 
 
 def sig_matches(stored, detail):
     """Does an accepted issue's stored signature still match this detail? (older signatures held the whole text)"""
-    return mask_libs(str(stored or "").split("; used by ")[0]) == issue_sig(detail)
+    return mask_libs(without_elsewhere(stored).split("; used by ")[0]) == issue_sig(detail)
 
 
 # One accepted_issues.json entry per key (category|node|label). One script or object can carry several issues of one
@@ -115,7 +127,10 @@ def all_issues(report, compile_result=None):
     cr = compile_result or {}
     if cr.get("status") == "ran":
         for sc, errs in (cr.get("results") or {}).items():
-            out += [dict(severity="error", category="compile_error", node="script:" + sc, label=sc, detail=e)
+            import nwn_compile
+            # the compiler's text is the detail (ticks match it); the nesting-limit error gets its fix
+            out += [dict(severity="error", category="compile_error", node="script:" + sc, label=sc, detail=e,
+                         **({"fix": nwn_compile.DEPTH_FIX} if "TOO MANY LEVELS" in e.upper() else {}))
                     for e in errs]
     return out
 

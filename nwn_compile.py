@@ -40,12 +40,14 @@ is not attributed to a script (the log is returned so it can be read).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 import nwnlib as n
 
@@ -62,6 +64,74 @@ EXE = "nwn_script_comp.exe" if os.name == "nt" else "nwn_script_comp"
 
 
 FOLDER_CAP = 2000      # entries listed at most when Settings names a folder (a whole drive picked by mistake)
+
+
+DEPTH_ENV = "NWN_MAX_INCLUDE_DEPTH"
+
+
+DEFAULT_DEPTH = 16   # CSCRIPTCOMPILER_INCLUDE_LEVELS (neverwinter.nim nwscript/native/scriptcomp.h): a chain of 16
+                     # #include files below the script fails with INCLUDE TOO MANY LEVELS, 15 compiles (checked)
+DEPTH_FIX = ("The #include chain is deeper than the compiler's limit (16 by default, as in the toolset). Flatten it, "
+             "or - if you compile with a higher --max-include-depth - set the same number in Settings > Compiler "
+             "include depth and Validate again.")
+
+
+def parse_depth(v):
+    """The include depth in v (text or int) as an int 1-200, or None for blank or anything else. ASCII digits only:
+    "²" or "３２" pass str.isdigit() but not int() or the compiler, and a value saved that way must never stop the
+    dashboard from starting (an independent review). Never raises."""
+    v = str(v if v is not None else "").strip()
+    if re.fullmatch(r"[0-9]{1,3}", v) and 1 <= int(v) <= 200:
+        return int(v)
+    return None
+
+
+_PIN = threading.local()     # a depth pinned for one build or audit on this thread (pinned_depth)
+
+
+@contextlib.contextmanager
+def pinned_depth(depth):
+    """Within the with-block, include_depth() on this thread returns `depth`, whatever the environment says. A build
+    and its audit run on one dashboard thread while Settings can be saved on another: without the pin, a depth saved
+    mid-build made the audit's clean compile and analysis judge at a different limit than the original's - a broken
+    include chain passed (an adversarial pass). Restores the previous pin on exit."""
+    d = parse_depth(depth)
+    if d is None:      # never pin a silent 16 in place of a depth someone meant (a review)
+        raise ValueError(f"include depth {depth!r} is not a number from 1 to 200")
+    prev = getattr(_PIN, "depth", None)
+    _PIN.depth = d
+    try:
+        yield _PIN.depth
+    finally:
+        _PIN.depth = prev
+
+
+def include_depth():
+    """The #include nesting limit compiles use: a depth pinned on this thread (pinned_depth: builds and audits), else
+    env NWN_MAX_INCLUDE_DEPTH (the dashboard sets it from Settings > Compiler include depth, nwn_compile.py and
+    nwn_build.py from --max-include-depth) when valid, else the compiler's default 16. Also the limit
+    nwn_lints.include_depth judges by. Never raises."""
+    return getattr(_PIN, "depth", None) or parse_depth(os.environ.get(DEPTH_ENV)) or DEFAULT_DEPTH
+
+
+def depth_args():
+    """["--max-include-depth", "N"] when the depth isn't the compiler's default, else []. A package with deeper
+    #include chains (the PRC needs 32) is compiled with a raised limit by its builders; at the default every such
+    script fails with INCLUDE TOO MANY LEVELS (a tester's report). Never raises."""
+    d = include_depth()
+    return [] if d == DEFAULT_DEPTH else ["--max-include-depth", str(d)]
+
+
+def set_depth_from_arg(value):
+    """Command-line --max-include-depth: set env NWN_MAX_INCLUDE_DEPTH for this run's compiles and analyses. Returns
+    an error sentence for a value outside 1-200, else None."""
+    if value is None:
+        return None
+    d = parse_depth(value)
+    if d is None:
+        return f"--max-include-depth {value}: give a number from 1 to 200"
+    os.environ[DEPTH_ENV] = str(d)
+    return None
 
 
 def _search_folder(folder):
@@ -206,7 +276,7 @@ def compile_module(module_path, compiler=None, nwn_root=None, extra_dirs=(), tim
                 names.append(fn.lower()[:-4])
         # -c compile, -y keep going after a script fails (so every error is reported), -s simulate: write no .ncs.
         # Argument list, no shell: paths with spaces or odd characters are passed as they are.
-        cmd = [comp, "-c", "-y", "-s", "--quiet"]
+        cmd = [comp, "-c", "-y", "-s", "--quiet"] + depth_args()
         root = nwn_root or os.environ.get("NWN_ROOT")
         if root:
             cmd += ["--root", root]
@@ -271,7 +341,7 @@ def compile_files(folder, names, out_dir, compiler=None, nwn_root=None, nwn_user
     missing = [nm for nm in names if f"{nm.lower()}.nss" not in on_disk]
     if not files:
         return dict(status="ran", results={}, written=[], missing=missing)
-    cmd = [comp, "-c", "-y", "--quiet", "-d", out_dir]      # no -s: real compile, .ncs go to out_dir (-d)
+    cmd = [comp, "-c", "-y", "--quiet", "-d", out_dir] + depth_args()  # no -s: real compile, .ncs go to out_dir
     root = nwn_root or os.environ.get("NWN_ROOT")
     if root:
         cmd += ["--root", root]
@@ -342,14 +412,25 @@ def main(argv=None):
     ap.add_argument("--nwn-root", help="NWN install folder (contains data/ and lang/)")
     ap.add_argument("--nwn-user", help="NWN user folder (Documents/Neverwinter Nights)")
     ap.add_argument("--dirs", action="append", default=[], help="extra include folders (e.g. extracted haks)")
+    ap.add_argument("--max-include-depth", help="the compiler's #include nesting limit (default 16, as the toolset; "
+                                                 "some packages need 32)")
     a = ap.parse_args(argv)
+    bad = set_depth_from_arg(a.max_include_depth)
+    if bad:
+        print(bad)
+        return 2
     r = compile_module(a.module, a.compiler, a.nwn_root, a.dirs, nwn_user=a.nwn_user)
     if r["status"] != "ran":
         print(r["status"].upper() + ": " + r.get("reason", ""))
         return 2
+    deep = False
     for s, errs in sorted(r["results"].items()):
         for e in errs:
             print(f"FAIL {s}: {e}")
+            deep = deep or "TOO MANY LEVELS" in e.upper()
+    if deep:
+        print("(INCLUDE TOO MANY LEVELS: compiled with --max-include-depth " + str(include_depth())
+              + "; pass the number you compile with, e.g. --max-include-depth 32)")
     print(f"{r['ok']} compiled OK, {r['failed']} failed")
     return 1 if r["failed"] else 0
 

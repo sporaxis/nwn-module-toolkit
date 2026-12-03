@@ -61,6 +61,21 @@ def main():
         ls = [i for i in rep["issues"] if i["category"] == "locstring_both"]
         per = {i["label"]: i for i in ls if i["node"] != "module"}
         check("analysis ran", not rc, rc)
+        # a tester: the module warning "doesn't give me any resref" - it lists the files (linked) and the CSV has
+        # every field
+        mw = [i for i in ls if i["node"] == "module"]
+        check("the module warning lists every file (linked to it) with its counts",
+              len(mw) == 1 and len(mw[0].get("places", [])) == len(per) and len(mw[0]["place_nodes"]) == len(per)
+              and any(p.startswith("it_diff.uti: 1 field(s) - 0 the same as the talk-table line, 1 different")
+                      for p in mw[0]["places"]) and "reports/locstrings.csv" in mw[0].get("fix", ""), mw)
+        import csv as _csv
+        rows = list(_csv.DictReader(open(os.path.join(out, "reports", "locstrings.csv"), encoding="utf-8-sig")))
+        check("reports/locstrings.csv: one row per field, with resref, field, number and both texts",
+              any(r["resref"] == "it_diff" and r["same_as_talk_table"] == "no" and r["text"] == "New Name"
+                  and r["talk_table_text"] == "Old Name" for r in rows)
+              and len(rows) == sum(int(p.split(": ", 1)[1].split(" ", 1)[0]) for p in mw[0]["places"]),
+              rows[:3])
+        check("report.json doesn't carry the field list", "locstring_fields" not in rep)
         check("same text as the line: an info note saying to remove the text",
               per.get("it_same.uti", {}).get("severity") == "info" and "remove the text" in per["it_same.uti"]["detail"],
               per.get("it_same.uti"))

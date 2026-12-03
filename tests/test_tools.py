@@ -491,6 +491,18 @@ def test_perf(tmp, mod, out, rep):
     check("perf: creatures and custom heartbeats counted per area", busy.get("creatures") == 90 and busy.get("custom_heartbeats") >= 90, busy)
     check("perf: crowded area flagged", any(f["node"] == "area:busy" for f in F.get("perf_spawn_density", [])), F.get("perf_spawn_density"))
     check("perf: area with many custom heartbeats flagged", any(f["node"] == "area:busy" for f in F.get("perf_area_heartbeats", [])))
+    # a tester asked for the heartbeat scripts and the objects' resrefs (2026-11-09): How to fix names the scripts with
+    # counts, `places` lists every object (script: name [blueprint resref])
+    hb = [f for f in F.get("perf_area_heartbeats", []) if f["node"] == "area:busy"]
+    import nwn_fixes as _NF
+    hb_fix = _NF.FIXES["perf_area_heartbeats"](hb[0]) if hb else ""
+    check("perf: many custom heartbeats - names the scripts (with counts) and lists every object",
+          hb and hb[0].get("scripts", {}).get("hb_busy") == busy.get("custom_heartbeats")
+          and len(hb[0].get("places", [])) == busy.get("custom_heartbeats")
+          and hb[0]["places"][0].startswith("hb_busy: ") and "[" in hb[0]["places"][0]
+          and f"hb_busy ({busy.get('custom_heartbeats')} objects)" in hb_fix
+          and hb[0]["detail"].endswith("placed objects run custom heartbeat scripts here (each every 6 s)"),
+          (hb[:1], hb_fix))
     check("perf: heartbeat that walks every object is flagged", any(f["node"] == "script:hb_busy" for f in F.get("perf_heavy_heartbeat", [])),
           F.get("perf_heavy_heartbeat"))
     check("perf: DelayCommand in a loop on a heartbeat is a warning", any(f["node"] == "script:hb_busy" and f["severity"] == "warning"

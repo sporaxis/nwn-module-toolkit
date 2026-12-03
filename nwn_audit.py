@@ -68,6 +68,7 @@ import nwnlib as n
 import nwn_analysis
 import nwn_compile
 import nwn_index
+import nwn_sheets
 
 
 def _db(path):
@@ -101,7 +102,7 @@ def _override_only_nodes(db, og):
     return only
 
 
-def _reach_as_clean(og, roots, avoid):
+def _reach_as_clean(og, roots, avoid, no_game=False):
     """The original's reach from `roots` as the clean module's re-index (which never reads override folders) can see
     it: nodes in `avoid` (override-only, _override_only_nodes) are reached but not walked through, and a reference
     that only override copies made (og.override_pairs: the index attributes every reference to the copy it was read
@@ -118,7 +119,9 @@ def _reach_as_clean(og, roots, avoid):
         cur = q.popleft()
         if (cur.startswith("file:") and cur.endswith(".itp")) or cur in avoid:
             continue        # palettes list every blueprint - not a use; override-only: reached, not passed
-        for dst, _kind, _via in og.fwd.get(cur, []):
+        for dst, _kind, via in og.fwd.get(cur, []):
+            if no_game and "(the game's " in (via or ""):
+                continue    # read from the game's data (nwn_index.follow_base_includes), which the clean index lacks
             if dst not in seen and (cur, dst) not in pairs:
                 seen.add(dst); q.append(dst)
     return seen
@@ -177,7 +180,18 @@ WORDING_ONLY = {"tlk_not_found", "tlk_inside_module"}
 # categories whose detail starts with a count ("12 text field(s)", "3 portrait row(s)"): new only when the count grew -
 # fewer is the build working, and an original analysed by an older version counted more (1.5.10 leaves the game's
 # own portrait rows out), so a smaller count must not look new while a larger one (an edit adding rows) still does
-COUNTED = {"locstring_both": r"(\d+) text field", "portrait_files": r"(\d+) portrait row"}
+# identifier_load: a script's own count ("about 15,100 names"); a build that deletes scripts can turn a group of notes
+# back into warnings (25 or fewer near the limit), which is the same finding with no more names - not new
+# categories whose detail may end ". Found elsewhere: ..." (nwn_analysis.add_found_elsewhere, missing blueprints)
+ELSEWHERE_CATS = {"missing_script", "missing_include", "missing_conversation", "missing_blueprint",
+                  "blueprint_not_in_module"}
+COUNTED = {"locstring_both": r"(\d+) text field", "portrait_files": r"(\d+) portrait row",
+           # rows whose pictures exist only with an underscore: fixing one row must not make the rest "new"
+           "portrait_underscore": r"(\d+) portrait row",
+           "identifier_load": r"about ([\d,]+) names",
+           # include_depth groups too (more than 25 close to the limit: notes under one warning): a script's own depth
+           # decides, so a build deleting a few scripts doesn't make the rest "new" warnings, and a deeper chain does
+           "include_depth": r"chain is (?:over )?(\d+) deep"}
 
 
 def _check_log_shape(changes):
@@ -206,6 +220,48 @@ def _check_log_shape(changes):
 
 
 def audit(orig_dir, build_dir, name, compiler=None, nwn_root=None, nwn_user=None, dirs=(), verbose=True):
+    """Audit the clean build at the original analysis's include depth (see _audit for the arguments and the result).
+
+    The compiles and the include checks on both sides run at the depth the ORIGINAL was analysed with (its report's
+    include_depth_limit), pinned for this thread whatever the environment, Settings or --max-include-depth say:
+    judging the clean module at a higher limit passed a build whose include chain fails at the original's (an
+    adversarial pass). Raises ValueError, with a sentence to show, when the original predates these rules (Analyse
+    it again) or the build recorded a different depth than the original's."""
+    import nwn_compile
+
+    def load(path):
+        """A JSON object from path, or None when it is missing, not JSON or not an object (never raises)."""
+        try:
+            with open(path, encoding="utf-8") as fh:
+                v = json.load(fh)
+            return v if isinstance(v, dict) else None
+        except (OSError, ValueError, RecursionError):
+            return None
+    orep = load(os.path.join(orig_dir, "report.json"))
+    if orep is None:
+        raise ValueError("the original analysis's report.json can't be read (missing or damaged): analyse the original "
+                         "again, then build and audit. Nothing was checked.")
+    rules = orep.get("library_include_rules")
+    limit = nwn_compile.parse_depth(orep.get("include_depth_limit"))
+    if not isinstance(rules, int) or isinstance(rules, bool) or rules < 4 or not limit:
+        raise ValueError("the original analysis has no usable include depth (made by an older version of the "
+                         "toolkit, or its report was changed): analyse the original again, then build and audit. "
+                         "Nothing was checked.")
+    ch = load(os.path.join(build_dir, "changes.json")) or {}
+    # a build that recorded no depth was made before the setting existed, so it compiled at the compiler's default
+    # (16): an absent or null value must not skip the comparison (a second adversarial pass re-audited such a build
+    # against an original analysed again at 32 and passed a script that never compiled)
+    raw = ch.get("include_depth")
+    built_at = nwn_compile.DEFAULT_DEPTH if raw is None else nwn_compile.parse_depth(raw)
+    if built_at != limit:
+        raise ValueError(f"the build compiled at include depth {raw if raw is not None else nwn_compile.DEFAULT_DEPTH}, "
+                         f"but the original was analysed at {limit}: build again (after Analyse again if you changed "
+                         "Settings > Compiler include depth). Nothing was checked.")
+    with nwn_compile.pinned_depth(limit):
+        return _audit(orig_dir, build_dir, name, compiler, nwn_root, nwn_user, dirs, verbose)
+
+
+def _audit(orig_dir, build_dir, name, compiler=None, nwn_root=None, nwn_user=None, dirs=(), verbose=True):
     """Audit the clean build <build_dir>/<name> against the original analysis and write audit.json / audit.md.
 
     orig_dir: the ORIGINAL module's analysis folder. build_dir: the build folder (holds changes.json, <name>/ and
@@ -605,7 +661,19 @@ def audit(orig_dir, build_dir, name, compiler=None, nwn_root=None, nwn_user=None
     def sig(i):
         """Comparable signature of an issue: (category, node, detail without its 'used by ...' tail)."""
         # ignore the 'used by ...' tail: deleting one user of a missing resource is not a new problem
-        d = re.sub(r"[;,]?\s*used by .*$", "", i["detail"])
+        # ... and where else the file was found (another module file beside the original, the toolset's working
+        # folder): the clean build sits in another folder, so that tail differs or is absent there
+        d = i["detail"] or ""
+        if i["category"] in ELSEWHERE_CATS:          # only where that tail is written: no other text is ever cut
+            d = nwn_sheets.without_elsewhere(d)
+        d = re.sub(r"[;,]?\s*used by .*$", "", d)
+        # ... and what was said about haks or the game not being loaded: the same finding whether the hak was missing
+        # when the original was analysed and found for the build, or the other way round (its real severity is in
+        # `was`) - a no-op build FAILed with four "new" findings after the hak was put in place (a second pass)
+        d = re.sub(r"\s*\((?:\d+ hak\(s\)[^)]*|the base game) not loaded[^)]*\)", "", d)
+        d = re.sub(r"\s*\(\d+ hak\(s\) the module lists were not loaded[^)]*\)", "", d)
+        d = re.sub(r" - a note until the hak is found: .*$", "", d)
+        d = re.sub(r" - \d+ hak\(s\) the module lists were not found \(.*$", "", d)
         if back_re:                     # a rebuilt hak has a new name - it is still the same hak
             d = back_re.sub(lambda m: back[m.group(1).lower()], d)
         if i["category"] == "include_cycle":
@@ -639,9 +707,10 @@ def audit(orig_dir, build_dir, name, compiler=None, nwn_root=None, nwn_user=None
             o_places.setdefault(i["node"], set()).update(p_ for p_ in sig(i)[2].split(" | ") if p_)
 
     def count_of(i):
-        """The count a COUNTED issue's detail starts with ("12 text field(s) in ..."), else 0."""
-        m_ = re.match(COUNTED.get(i["category"], "$^"), i.get("detail") or "")
-        return int(m_.group(1)) if m_ else 0
+        """The count a COUNTED issue's detail holds ("12 text field(s) in ...", "#include chain is 16 deep"), else 0.
+        Searched, not matched at the start: include_depth's text begins with "#include"."""
+        m_ = re.search(COUNTED.get(i["category"], "$^"), i.get("detail") or "")
+        return int(m_.group(1).replace(",", "")) if m_ else 0
     # the original's count per (category, node): for locstring_both 0 when it was analysed with the check and had
     # none, None when analysed before the check existed (1.5.9's locstring_rules); portrait_files always existed
     o_counts = defaultdict(int)
@@ -681,6 +750,8 @@ def audit(orig_dir, build_dir, name, compiler=None, nwn_root=None, nwn_user=None
         s_ = sig(i)
         if s_[2] == "":                          # a resource_conflict that only involved the override
             return False
+        if i["category"] == "not_compiled" and i["node"] == "module":
+            return False     # the grouping row (nwn_analysis.group_not_compiled): the per-script rows carry the finding
         if i["category"] in COUNTED:
             # fewer is the build (deletions, the localised-text fix) working: new only when the count grew. An
             # original analysed before 1.5.9 has no locstring_both count; the clean one is then not compared
@@ -699,7 +770,13 @@ def audit(orig_dir, build_dir, name, compiler=None, nwn_root=None, nwn_user=None
     # "was": a severity the analysis lowered only because something wasn't loaded (nwn_analysis.include_notes - a hak the
     # module lists not found); the audit's analysis of the clean module has the same gap, so it judges the original one
     sev = lambda i: i.get("was") or i["severity"]  # noqa: E731
-    new_issues = [i for i in c_rep["issues"] if sev(i) in ("error", "warning") and is_new(i)]
+    # a script's identifier_load note is a warning grouped under one module warning (more than 25 near the limit):
+    # its own count still decides, or an edit growing a shared include for 30 scripts would pass unseen (a second
+    # adversarial pass)
+    new_issues = [i for i in c_rep["issues"] if (sev(i) in ("error", "warning") or
+                                                 (i["category"] in ("identifier_load", "include_depth")
+                                                  and i["node"] != "module"))
+                  and is_new(i)]
     # "not compiled" on a script you edited is reported by edits_compiled below (a WARN), not as a broken reference
     # (any severity: a new script nothing uses yet has its "not compiled" lowered to info, but still needs compiling)
     uncompiled_edits = [i for i in c_rep["issues"] if i["category"] == "not_compiled" and i["node"] in edited_scripts]
@@ -707,8 +784,13 @@ def audit(orig_dir, build_dir, name, compiler=None, nwn_root=None, nwn_user=None
     # an original analysed before 1.5.11 never judged a library's include order by the scripts that compile with it,
     # or reported prototypes that way: such findings may be in the original module too, so they are a warning to
     # analyse the original again, not proof the build broke something (a third adversarial pass: a no-op build FAILed)
-    predates = [] if (o_rep.get("library_include_rules") or 0) >= 2 else [
-        i for i in new_issues if i["category"] in ("missing_include", "include_cycle", "include_via_users")]
+    predates = [] if (o_rep.get("library_include_rules") or 0) >= 3 else [
+        i for i in new_issues if i["category"] in ("missing_include", "include_cycle", "include_via_users",
+                                                   "include_depth")]
+    # (an original analysed before map_checks 2 is refused by the build - nwn_build - rather than excused here: excusing
+    # its map findings let a broken transition pass as a warning, a second adversarial pass.) The clean module's own
+    # map checks failing while the original's ran means its transitions went unchecked: that fails the check
+    map_unchecked = bool(o_rep.get("map_checks")) and not c_rep.get("map_checks")
     new_issues = [i for i in new_issues if i not in predates]
     new_errors = [i for i in new_issues if sev(i) == "error"]
     # an edited script whose .ncs was carried over from the original: the game runs the OLD compiled code
@@ -738,12 +820,14 @@ def audit(orig_dir, build_dir, name, compiler=None, nwn_root=None, nwn_user=None
               "An include is copied into every script that uses it when that script is compiled, so editing an include "
               "changes nothing in game until all of them are recompiled.")
     check("references", "No new broken references or validation errors",
-          "FAIL" if new_errors else ("WARN" if new_issues or predates else "PASS"),
-          ([f"NEW {i['severity']}: {i.get('label') or i['node']}: {i['detail']}" for i in new_issues] or
+          "FAIL" if new_errors or map_unchecked else ("WARN" if new_issues or predates else "PASS"),
+          ([f"NEW {i.get('was') or i['severity']}: {i.get('label') or i['node']}: {i['detail']}" for i in new_issues] or
            [f"clean module issues: {_counts_sentence(c_rep['summary']['issues'])} (original: "
             f"{_counts_sentence(o_rep['summary']['issues'])})"]) +
           [f"not compared - the original was analysed by an older version (Overview -> Analyse again, then build "
-           f"again): {i['severity']}: {i.get('label') or i['node']}: {i['detail']}" for i in predates],
+           f"again): {i['severity']}: {i.get('label') or i['node']}: {i['detail']}" for i in predates] +
+          ([f"the clean module's area checks failed, so its area transitions were not checked: "
+            f"{(c_rep.get('map_summary') or {}).get('error') or 'no map checks in its report'}"] if map_unchecked else []),
           "Full validation re-run on the clean module and compared with the original.")
 
     # 6 areas / placed objects - proves every kept area keeps its listing in module.ifo and its object counts per type.
@@ -843,7 +927,16 @@ def audit(orig_dir, build_dir, name, compiler=None, nwn_root=None, nwn_user=None
     # override lists): the original's reach is worked out as the clean module's re-index sees it (_reach_as_clean):
     # not through override-only resources, and never along a reference only an override's copy made.
     override_only = _override_only_nodes(odb, og)
-    o_live = {k for k in _reach_as_clean(og, roots_of(og, override_only), override_only)
+    # the game's own includes were read for the original but can't be for the clean module (the game folder is not
+    # there now - a build on another machine): the chains through them are left out of the original's reach too,
+    # rather than every module script reached only that way counting as lost (an adversarial pass)
+    def _base_read(d_):
+        try:
+            return int(dict(d_.execute("SELECT key, value FROM meta").fetchall()).get("base_index") or 0) > 0
+        except (sqlite3.Error, ValueError):
+            return False
+    no_game = _base_read(odb) and not _base_read(cdb)
+    o_live = {k for k in _reach_as_clean(og, roots_of(og, override_only), override_only, no_game)
               if og.nodes.get(k, {}).get("in_module")}
     c_live = live(cg)
     # Only those still in the clean module are kept and become a note; one that is no longer in it at all (and that
@@ -981,7 +1074,7 @@ def main(argv=None):
     ap.add_argument("--compiler")
     ap.add_argument("--nwn-root")
     ap.add_argument("--nwn-user")
-    a = ap.parse_args(argv)
+    a = ap.parse_args(argv)     # no include depth option: the audit always uses the original analysis's
     if not os.path.isfile(os.path.join(a.original, "index.sqlite")):
         print(f"No analysis found in {a.original} (it has no index.sqlite) - give the original module's analysis "
               "folder, e.g. nwn_workspace/<module>")
@@ -993,7 +1086,11 @@ def main(argv=None):
     if not os.path.isdir(os.path.join(a.build, a.name)):
         print(f"Not found: {os.path.join(a.build, a.name)} - check the clean module's name")
         return 2
-    audit(a.original, a.build, a.name, a.compiler, a.nwn_root, a.nwn_user)
+    try:
+        audit(a.original, a.build, a.name, a.compiler, a.nwn_root, a.nwn_user)
+    except ValueError as ex:
+        print(ex)
+        return 2
     return 0
 
 

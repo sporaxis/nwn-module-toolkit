@@ -388,6 +388,14 @@ def locstring_both(value, tlk):
         return None
 
 
+# one #include directive: the word, optional space or /* comments */, then the quoted name
+INCLUDE_ON_LINE = re.compile(r'#\s*include\s*(?:/\*.*?\*/\s*)*"([^"]+)"')
+# a line counts as code of its own (what makes the compiler skip a file it has already started) only when it holds
+# an identifier, number or keyword: the compiler drops characters it doesn't know ($, @, \, a UTF-8 byte-order
+# mark) without making anything of them (a second adversarial pass, against scriptcomplexical.cpp)
+CODE_CHAR = re.compile(r"[A-Za-z0-9_]")
+
+
 def lex_nss(src: str):
     """Returns (code_without_comments, includes, literals[(line, func, literal, concatenated)]).
 
@@ -422,9 +430,20 @@ def lex_nss(src: str):
         if c == "#":
             j = src.find("\n", i)
             directive = src[i:(L if j < 0 else j)]
-            m = re.match(r'#\s*include\s+"([^"]+)"', directive)    # #include "x0_i0_spells" -> x0_i0_spells
-            if m:
-                includes.append((line, m.group(1).lower()))
+            # #include "x0_i0_spells" -> x0_i0_spells. The compiler reads #include and the string as two tokens, so
+            # #include"b" (no space), a /* comment */ between them and a second #include on the same line all count
+            # (a second adversarial pass: such includes were missed, and a loop through them was never reported)
+            m = None
+            for m_ in re.finditer(INCLUDE_ON_LINE, directive):
+                if m_.start() != (m.end() if m else 0) and directive[(m.end() if m else 0):m_.start()].strip():
+                    break                           # something other than space before it: not a directive
+                includes.append((line, m_.group(1).lower()))
+                m = m_
+            if m is None and re.fullmatch(r"#\s*include\s*(?:/\*.*?\*/\s*)*(?://.*|/\*.*)?", directive):
+                # #include with its name on a later line: the compiler takes the next token, the string
+                nxt = re.match(r'\s*"([^"\n]+)"', src[(L if j < 0 else j):])
+                if nxt:
+                    includes.append((line, nxt.group(1).lower()))
             # a comment after the directive is a comment (#include "x" // no main() here), not code: the directive
             # ends where it starts, and the normal scan takes it from there (also a /* that runs on to later lines)
             # (outside "..." only: #define X "//" keeps its text)
@@ -1470,7 +1489,18 @@ class Indexer:
             # extension "x" refers to (x.utp rather than x.utc)
             if func == "CreateObject" and not concat:
                 code_lines = code_lines or code.split("\n")
-                mt = re.search(r"OBJECT_TYPE_(\w+)", code_lines[line - 1] if 0 < line <= len(code_lines) else "")
+                here = code_lines[line - 1] if 0 < line <= len(code_lines) else ""
+                mt = re.search(r"OBJECT_TYPE_(\w+)", here)
+                if not mt and "CreateObject" not in here:
+                    # the call is written over several lines (BioWare's own style: the type on the line of
+                    # CreateObject(, the name on the next) - go back to the line that opens the call
+                    for back in range(line - 2, max(-1, line - 7), -1):
+                        if "CreateObject" in code_lines[back]:
+                            # the last call opened before the name (two calls on that line: the nearer one)
+                            found = list(re.finditer(r"CreateObject\s*\(\s*(?:OBJECT_TYPE_(\w+))?",
+                                                     " ".join(code_lines[back:line - 1])))
+                            mt = found[-1] if found and found[-1].group(1) else None
+                            break
                 ext_ = OBJECT_TYPE_EXT.get(mt.group(1) if mt else "")
                 if ext_:
                     self.obj_types[(sn, line, lit.lower())] = ext_
@@ -1534,8 +1564,15 @@ class Indexer:
             elif kind == "blueprint":
                 # the name has no extension: link every blueprint type that exists with it; if none exists, guess
                 # from the OBJECT_TYPE_ on the line, else from the call (CreateItemOnObject -> .uti, else .utc)
-                exts = known_bp.get(low) or [self.obj_types.get((owner, line, low)) or
-                                             ("uti" if "Item" in func else "utc")]
+                # ... and before guessing, the game's own blueprint of that name (plc_portal is the game's .utp)
+                typed = self.obj_types.get((owner, line, low))
+                guess = "uti" if "Item" in func else "utc"
+                # the game's type only for an untyped CreateObject: CreateItemOnObject makes items, whatever else
+                # the game has under that name
+                exts = (known_bp.get(low) or ([typed] if typed else None)
+                        or ([] if "Item" in func else
+                            [e for e in sorted(BLUEPRINT_EXTS) if f"{low}.{e}" in self.base_names])
+                        or [guess])
                 for e in exts:
                     self.edge(owner, self.node(f"bp:{low}.{e}", "blueprint", f"{low}.{e}"), "spawns", via)
             elif kind == "quest":
@@ -1803,11 +1840,123 @@ class Indexer:
         self.db.executescript(INDEXES)
         self.db.commit()
 
+    def _group_compiles(self, group, inc, inc_line):
+        """Does a group of scripts that include each other in a loop compile? The official compiler pastes a file
+        once: entering a file it is still pasting is an error (INCLUDE RECURSIVE) unless that file has code of its own
+        before the #include it stopped at - then it is skipped as already included (checked against the compiler:
+        "int A();" before the #include compiles; a comment, blank lines or another #include there doesn't).
+
+        Judged per FILE over the whole group (a strongly connected set of includes, or one file including itself), not
+        per reported loop: a file may re-enter the group through an #include the reported loop doesn't use (a includes
+        c before b: a -> c -> a fails while a -> b -> c -> a looked fine - an adversarial probe found 6 in 1,800 random
+        layouts). Each member must have code above its FIRST #include of any member. That is safe: it can call a loop
+        that compiles an error (when a member no script enters first lacks code, or code shares the #include's line),
+        never the other way. group: set of script node ids; inc: {node: set of included nodes}; inc_line: {(src, dst):
+        first #include line}. Never raises."""
+        try:
+            for a in group:
+                lines = [inc_line.get((a, b)) for b in inc.get(a, ()) if b in group]
+                if not lines or None in lines:
+                    return False
+                first = min(lines)
+                row = self.db.execute("SELECT source FROM scripts sc JOIN files f ON f.id=sc.file_id JOIN sources s "
+                                      "ON s.id=f.source_id WHERE sc.name=? ORDER BY "
+                                      f"s.kind NOT IN ('hak','module'), {n.source_rank_sql()} LIMIT 1",
+                                      (a[7:],)).fetchone()
+                if not row or not row[0]:
+                    return False
+                code = lex_nss(row[0])[0].split("\n")[:first - 1]
+                if not any(CODE_CHAR.search(ln) and not ln.lstrip("\ufeff \t").startswith("#") for ln in code):
+                    return False
+            return True
+        except Exception:  # noqa - an unreadable source: keep the error
+            return False
+
+    @staticmethod
+    def _include_groups(inc):
+        """{node: frozenset of its group} for every script in an include loop: the strongly connected parts of the
+        include graph with more than one member, or one member including itself (Tarjan's algorithm with an explicit
+        stack - no recursion limit on deep chains). Never raises on any graph."""
+        index, low, onst, st, out, counter = {}, {}, set(), [], {}, [0]
+        for root in sorted(inc):
+            if root in index:
+                continue
+            work = [(root, iter(sorted(inc.get(root, ()))))]
+            index[root] = low[root] = counter[0]; counter[0] += 1; st.append(root); onst.add(root)
+            while work:
+                v, it = work[-1]
+                w_ = next(it, None)
+                if w_ is not None:
+                    if w_ not in index:
+                        index[w_] = low[w_] = counter[0]; counter[0] += 1; st.append(w_); onst.add(w_)
+                        work.append((w_, iter(sorted(inc.get(w_, ())))))
+                    elif w_ in onst:
+                        low[v] = min(low[v], index[w_])
+                    continue
+                work.pop()
+                if work:
+                    low[work[-1][0]] = min(low[work[-1][0]], low[v])
+                if low[v] == index[v]:
+                    comp = []
+                    while True:
+                        x = st.pop(); onst.discard(x); comp.append(x)
+                        if x == v:
+                            break
+                    if len(comp) > 1 or v in inc.get(v, ()):
+                        g = frozenset(comp)
+                        for x in comp:
+                            out[x] = g
+        return out
+
+    def follow_base_includes(self):
+        """Read the #include lines of the game's own includes that module scripts reach (x3_inc_horse, x0_i0_spells...)
+        from the game's data and record them as include edges, so the graph follows a chain module -> game -> module:
+        a tester's library reached its definer only through x3_inc_horse -> ... -> the module's own x0_i0_partywide,
+        which showed as "not #included by anything" (an adversarial pass). Only names no hak or module script has
+        (theirs win); an override-only name is read from the game too (the players' copy). Sets self.base_read_ok to
+        the names read. Never raises; without the game's data it does nothing."""
+        self.base_read_ok = set()
+        if not self.base_names:
+            return
+        row = self.db.execute("SELECT value FROM meta WHERE key='nwn_root'").fetchone()
+        try:
+            game = n.BaseGame(row[0]) if row and row[0] else None
+        except Exception:  # noqa - a damaged install only means the chains stay unread
+            game = None
+        if game is None:
+            return
+        have = {r[0] for r in self.db.execute(
+            "SELECT DISTINCT sc.name FROM scripts sc JOIN files f ON f.id=sc.file_id JOIN sources s "
+            "ON s.id=f.source_id WHERE s.kind IN ('hak','module')")}
+        todo = sorted({d[7:] for s_, d, k, v in self.edges if k == "include" and d[7:] not in have})
+        tried = set()
+        while todo:
+            name = todo.pop()
+            if name in tried or name in have or f"{name}.nss" not in self.base_names:
+                continue
+            tried.add(name)
+            try:
+                raw = game.get(name + ".nss")
+            except Exception:  # noqa - an unreadable game resource is the same as a missing one
+                raw = None
+            if not raw:
+                continue
+            self.base_read_ok.add(name)
+            _code, incs, _lits = lex_nss(n.decode_text(raw))
+            src = f"script:{name}"
+            for line, child in sorted(incs):
+                dst = self.node(f"script:{child}", "script", child)
+                self.edge(src, dst, "include", f"line {line} (the game's {name}.nss)", ov=False)
+                if child not in have:
+                    todo.append(child)
+
     def is_base_script(self, name):
         """True if script name comes with the base game: from the KEY index when it was read, else by name prefix."""
         if self.base_names:
             return f"{name}.ncs" in self.base_names or f"{name}.nss" in self.base_names
         return name.startswith(BASE_GAME_PREFIXES)
+
+    OTHER_MODS_MAX = 12       # other module files beside the analysed one whose key tables are read (step 2b)
 
     def find_missing_elsewhere(self):
         """For blueprints that something spawns, gives or places but no loaded source holds, look where a builder may
@@ -1827,6 +1976,17 @@ class Indexer:
         read is skipped)."""
         missing = sorted(nd["name"] for nd in self.nodes.values()
                          if nd["type"] == "blueprint" and not nd["in_module"])
+        # scripts, includes and conversations something names but no loaded source holds get the same search (three
+        # reports of "these ARE in the module" for an include, a script and 73 conversations): a script is looked
+        # for as source and compiled, a conversation as .dlg. The game's own are left out (never "missing").
+        for nd in self.nodes.values():
+            if nd["in_module"] or not nd["name"] or not n.safe_resref(nd["name"]):
+                continue
+            if nd["type"] == "script" and not self.is_base_script(nd["name"]):
+                missing += [nd["name"] + ".nss", nd["name"] + ".ncs"]
+            elif nd["type"] == "conversation" and f"{nd['name']}.dlg" not in self.base_names:
+                missing.append(nd["name"] + ".dlg")
+        missing = sorted(set(missing))
         if not missing:
             return
         want = set(missing)
@@ -1845,7 +2005,7 @@ class Indexer:
         squeezed = defaultdict(list)
         for key in self.resources:
             r, _, e = key.rpartition(".")
-            if e in BLUEPRINT_EXTS:
+            if e in BLUEPRINT_EXTS or e in ("nss", "ncs", "dlg"):
                 squeezed[(re.sub(r"\s+", "", r)[:16], e)].append(key)
         for name in missing:
             r, _, e = name.rpartition(".")
@@ -1886,11 +2046,38 @@ class Indexer:
                     newest = max(os.path.getmtime(os.path.join(temp, fn)) for fn in listing.values())
                     if newest > os.path.getmtime(mod_path) + 60:
                         self.issue("warning", "toolset_unsaved", "module",
-                                   f"The toolset's working folder ({temp}) holds this module and has files newer than "
+                                   f"The toolset's working folder ({n.shown_name(temp)}) holds this module and has files newer than "
                                    f"{os.path.basename(mod_path)}: it was changed in the toolset and not saved. This "
                                    "analysis read the saved .mod, so recent work is not in it")
                 except (OSError, ValueError):
                     pass
+
+            # 2b. another module file beside this one that has the file: a copy saved under another name (a backup, a
+            # "- Copy", a new version) is the usual way an analysis ends up reading the wrong file. Only files whose
+            # name starts like this module's are looked at, newest first, key tables only (n.erf_names: no link is
+            # followed, a damaged or absurdly large table is passed over), until OTHER_MODS_MAX of them were read.
+            stem = re.sub(r"[\W_]+", "", os.path.splitext(os.path.basename(mod_path))[0].lower())[:8]
+            this = os.path.normcase(os.path.abspath(mod_path))
+            cands = []
+            for low, fn in names_in_folder(mods_dir).items():
+                p = os.path.join(mods_dir, fn)
+                if (stem and low.endswith((".mod", ".backupmod")) and re.sub(r"[\W_]+", "", low).startswith(stem)
+                        and os.path.normcase(os.path.abspath(p)) != this):
+                    try:
+                        cands.append((-os.path.getmtime(p), fn, p))
+                    except OSError:
+                        continue
+            read = 0
+            for _t, fn, p in sorted(cands):
+                if read >= self.OTHER_MODS_MAX:
+                    break
+                names = n.erf_names(p)
+                if names is None:
+                    continue
+                read += 1
+                for name in want & names:
+                    found[name].append(f"another module file in the same folder, '{n.shown_name(fn)}' - is that "
+                                       "the one open in the toolset?")
 
         # 3. the development folder: the game loads it before everything else, but only on this machine
         if nwn_user:
@@ -1922,16 +2109,9 @@ class Indexer:
                         continue
                 except OSError:
                     continue
-                try:
-                    erf = n.Erf(os.path.join(d, fn))
-                    try:
-                        for e in erf.entries:
-                            if e.filename in want:
-                                found[e.filename].append(f"hak '{fn}', which module.ifo does not list")
-                    finally:
-                        erf.close()
-                except Exception:  # noqa - a damaged or locked hak is skipped
-                    continue
+                # key table only, no link followed, a damaged or absurdly large table passed over (n.erf_names)
+                for name in want & (n.erf_names(os.path.join(d, fn)) or set()):
+                    found[name].append(f"hak '{n.shown_name(fn)}', which module.ifo does not list")
         self.db.execute("INSERT OR REPLACE INTO meta VALUES ('found_elsewhere', ?)",
                         (json.dumps({k: v[:4] for k, v in found.items()}),))
 
@@ -1941,11 +2121,18 @@ class Indexer:
         Records issues for: #include cycles, .ncs without .nss, scripts with main()/StartingConditional() but no
         .ncs, libraries nothing includes, missing includes and missing scripts (unless base game), and a script
         used in the wrong role (a condition without StartingConditional, an event/action without main)."""
+        self.follow_base_includes()
         inc = defaultdict(set)
+        inc_line = {}                       # (src, dst) -> the first #include line in src that names dst
         for src, dst, k, v in self.edges:
             if k == "include":
                 inc[src].add(dst)
+                m_ = re.match(r"line (\d+)", v or "")
+                if m_:
+                    inc_line[(src, dst)] = min(inc_line.get((src, dst), 1 << 30), int(m_.group(1)))
         seen_cycles = set()
+        groups = self._include_groups(inc)           # every loop lies inside one group; judged once per group
+        verdict = {}
         # depth-first search with an explicit stack (no recursion limit on deep include chains); a step to a
         # script already on the current path closes a cycle. Each cycle is reported once (keyed by its members).
         # A script whose includes were all explored (done) is not walked again: walking every path made a dense
@@ -1965,16 +2152,27 @@ class Indexer:
                 if nxt in onpath:
                     cyc = path[path.index(nxt):]
                     key = frozenset(cyc)
-                    if key not in seen_cycles:
+                    if key not in seen_cycles and any(c[7:] not in getattr(self, "base_read_ok", ()) for c in cyc):
+                        # (a loop among the game's own includes alone is the game's, not the module's)
                         seen_cycles.add(key)
                         # reported on its alphabetically first member, written from there round, so the same cycle
                         # reads the same whatever the walk order (the build audit also compares cycles by members)
                         k0 = cyc.index(min(cyc))
                         cyc = cyc[k0:] + cyc[:k0]
                         cyc.append(cyc[0])
-                        self.issue("error", "include_cycle", cyc[0],
-                                   "#include cycle: " + " -> ".join(c[7:] for c in cyc) +
-                                   " (the compiler will fail with duplicate definitions)")
+                        grp = groups.get(cyc[0], frozenset(cyc))
+                        if grp not in verdict:
+                            verdict[grp] = self._group_compiles(grp, inc, inc_line)
+                        if verdict[grp]:
+                            self.issue("info", "include_cycle", cyc[0],
+                                       "#include cycle: " + " -> ".join(c[7:] for c in cyc) +
+                                       " (compiles: each file has code before the #include that closes the loop, so "
+                                       "the compiler skips a file it has already started)")
+                        else:
+                            self.issue("error", "include_cycle", cyc[0],
+                                       "#include cycle: " + " -> ".join(c[7:] for c in cyc) +
+                                       " (the compiler fails: INCLUDE RECURSIVE - a file in the loop has no code "
+                                       "before the #include that re-enters it)")
                 elif nxt in inc and nxt not in onpath and nxt not in done:
                     stack.append((nxt, iter(sorted(inc[nxt])))); path.append(nxt); onpath.add(nxt)
         scripts = {r[0]: (r[1], r[2], r[3]) for r in
@@ -1997,6 +2195,7 @@ class Indexer:
         row = self.db.execute("SELECT value FROM meta WHERE key='module_format'").fetchone()
         nasher = bool(row and row[0] == "nasher json")
         uncompiled = [nm for nm, (hm, hs, hn) in scripts.items() if (hm or hs) and not hn]
+        # (a plain folder of sources with nothing compiled is grouped later: nwn_analysis.group_not_compiled)
         if nasher and uncompiled:
             self.issue("info", "nasher_not_compiled", "module",
                        f"nasher project: {len(uncompiled)} script(s) are kept as source only (.nss) - nasher compiles them "
@@ -2016,6 +2215,13 @@ class Indexer:
             info = scripts.get(name)
             in_mod = info is not None or name in ncs_only
             if kind == "include" and info is None:
+                if "(the game's " in via:
+                    continue    # an #include line of the game's own include (follow_base_includes): not the module's
+                if name in getattr(self, "base_read_ok", ()):
+                    # the game's own include, read from its data: nothing to say (a note here read as "the toolkit
+                    # can't find the base files" - a tester, 2026-11-10); unread (no game data, a damaged BIF, only a
+                    # .ncs in the game) it stays a note below
+                    continue
                 sev = "info" if self.is_base_script(name) else "error"
                 self.issue(sev, "missing_include", src,
                            f"#include \"{name}\" not found in module ({via})" +
@@ -2129,21 +2335,87 @@ def ini_aliases(folder):
     return out
 
 
+INSTALL_DIRS = {"hak": "hk", "tlk": "tlk"}   # <install>/data/<folder>: the haks and talk tables the game ships
+
+
 def default_dirs(kind, nwn_root=None, nwn_user=None):
     """The folders the game may use for one kind ("hak", "tlk", "modules"), in search order: for each NWN folder
-    (_nwn_folders), the folder its nwn.ini [Alias] names for that kind first, then <folder>/<kind>. Duplicates are
-    dropped; folders may not exist."""
+    (_nwn_folders), the folder its nwn.ini [Alias] names for that kind first, then <folder>/<kind>; last the install's
+    data/hk or data/tlk (INSTALL_DIRS). Duplicates are dropped; folders may not exist."""
     out = []
     for p in _nwn_folders(nwn_root, nwn_user):
         for d in (ini_aliases(p).get(kind.upper()), os.path.join(p, kind)):
             if d and d not in out:
                 out.append(d)
+    # the install's own folders for the content the game ships: the premium modules (Kingmaker, ShadowGuard, Witch's
+    # Wake...) list km_resources.hak and the like, which the game keeps in <install>/data/hk, and their talk tables
+    # in data/tlk - their haks were "not found" (found trying the toolkit on them). Never a modules folder: the
+    # Modules-folder housekeeping must not offer to tidy the game's own data
+    sub = INSTALL_DIRS.get(kind)
+    if nwn_root and sub:
+        d = os.path.join(nwn_root, "data", sub)
+        if d not in out:
+            out.append(d)
     return out
 
 
 def default_hak_dirs(nwn_root=None, nwn_user=None):
     """The hak folders the game may use, in search order (default_dirs("hak"): nwn.ini [Alias] HAK= folders included)."""
     return default_dirs("hak", nwn_root, nwn_user)
+
+
+def module_stamp(module_path):
+    """How a packed module file looks right now: dict(path, mtime, mtime_ns, size), or {} for a module folder, no
+    path, or a file that can't be read. Stored at analysis time (meta module_stamp) and compared later
+    (module_changed). mtime is whole seconds (for showing), mtime_ns the exact time (for comparing: a file saved
+    again within the same second with the same size is still seen). Never raises."""
+    try:
+        if module_path and os.path.isfile(module_path):
+            st = os.stat(module_path)
+            return dict(path=os.path.abspath(module_path), mtime=int(st.st_mtime), mtime_ns=st.st_mtime_ns,
+                        size=st.st_size)
+    except (OSError, TypeError, ValueError):
+        pass
+    return {}
+
+
+def _same_time(a, b):
+    """Do two module stamps show the same saved time? The exact time (mtime_ns) decides when both have one with a
+    fraction of a second; when either has none (an older stamp, a file restored from a zip or kept on a disk that
+    stores whole seconds) the whole second decides - or a restored file would read as "saved again"."""
+    na, nb = a.get("mtime_ns"), b.get("mtime_ns")
+    if isinstance(na, int) and isinstance(nb, int) and na % 10 ** 9 and nb % 10 ** 9:
+        return na == nb
+    sa = a.get("mtime") if isinstance(a.get("mtime"), int) else (na // 10 ** 9 if isinstance(na, int) else None)
+    sb = b.get("mtime") if isinstance(b.get("mtime"), int) else (nb // 10 ** 9 if isinstance(nb, int) else None)
+    return sa == sb
+
+
+def module_changed(stamp):
+    """Has the module file been saved again (or gone) since an analysis read it? stamp: that analysis' module_stamp.
+    Returns dict(path, read_saved, now_saved, changed, gone) with times as "YYYY-MM-DD HH:MM" text ("" when a time
+    can't be shown), or None when the analysis has no usable stamp (a module folder, made by an older toolkit, or a
+    damaged report). Judged by the file's size and time - a file replaced by one of the same size AND time is not
+    seen. Reads only the file's size and time; never raises."""
+    try:
+        if not isinstance(stamp, dict) or not isinstance(stamp.get("path"), str) or not stamp["path"]:
+            return None
+
+        def fmt(t):
+            try:
+                return time.strftime("%Y-%m-%d %H:%M", time.localtime(int(t)))
+            except (TypeError, ValueError, OverflowError, OSError):
+                return ""
+        out = dict(path=stamp["path"], read_saved=fmt(stamp.get("mtime")), now_saved="", changed=False, gone=False)
+        now = module_stamp(stamp["path"])
+        if not now:
+            out["gone"] = True
+        else:
+            out["now_saved"] = fmt(now["mtime"])
+            out["changed"] = now["size"] != stamp.get("size") or not _same_time(stamp, now)
+        return out
+    except Exception:  # noqa - a notice on the Overview must never take the page down
+        return None
 
 
 def base_tlk_candidates(nwn_root):
@@ -2429,6 +2701,9 @@ def run_index(module_path, haks=(), overrides=None, tlk=None, out=None, write_js
         ix.budget = (t0 + time_budget, state_path)
     ix.db.execute("INSERT INTO meta VALUES ('module_path', ?)", (os.path.abspath(module_path),))
     ix.db.execute("INSERT INTO meta VALUES ('indexed_at', ?)", (time.strftime("%Y-%m-%d %H:%M:%S"),))
+    # which file was read, and how it looked then (a packed .mod only): the Overview shows it and says when the file
+    # has been saved again since - a tester's "these files ARE in the module" was unanswerable without it
+    ix.db.execute("INSERT INTO meta VALUES ('module_stamp', ?)", (json.dumps(module_stamp(module_path)),))
     ix.db.execute("INSERT INTO meta VALUES ('tlk_custom_name', ?)", (custom_name,))
     ix.db.execute("INSERT INTO meta VALUES ('extra_overrides', ?)", (json.dumps(extra_found),))
     for e in extra_missing:
@@ -2544,7 +2819,15 @@ def _plan_after_module(ix, haks, overrides, nwn_root, nwn_user, tlk_info):
                  f"module.ifo uses hak '{h}.hak' but it was not found/loaded - anything it provides (2das, "
                  "scripts, models) is invisible, so unused-file results are downgraded to Review")
     base = n.base_game_names(nwn_root)
-    if nwn_root and not base:
+    if not nwn_root:
+        # no install folder set and none detected: said on the Issues page too, not only the Overview banner - a
+        # tester read "conversation not found" for one of the game's own files and nothing there told him why
+        ix.issue("warning", "base_game_not_found", "module",
+                 "no NWN install folder is set and none was found, so the base game was not read - the game's own "
+                 "scripts, conversations, blueprints and textures can't be told apart from missing ones, and some "
+                 "\"not found\" findings below are the game's files. Set the install folder (the one containing "
+                 "'data') in Settings and analyse again")
+    elif not base:
         ix.issue("warning", "base_game_not_found", "module",
                  f"the NWN install folder '{nwn_root}' has no data/*.key files, so the base game was not read - "
                  "base-game scripts, blueprints and textures can't be told apart from missing ones. Set the install "

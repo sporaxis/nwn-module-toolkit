@@ -49,6 +49,7 @@ function. It does not follow loops, switch cases, values computed at run time, o
 from __future__ import annotations
 
 import os
+import functools
 import re
 from collections import defaultdict
 
@@ -233,6 +234,9 @@ class QuestInference:
         self.unfollowed_sets = defaultdict(list)  # system -> [(regex of names it could write, script)] for writes
                                                   # whose name is built at run time
         self.unfollowed_gets = defaultdict(list)  # the same for reads
+        # system -> [(regex, script, value type, line)] of the same writes: which type a run-time-named write stores
+        # and where (nwn_varaudit: a string stored under IntToString(n) explains a string read of "1")
+        self.unfollowed_typed = defaultdict(list)
         self.other_sets = defaultdict(list)       # (sys, key, vtype) -> writes on an object we couldn't identify
         self.string_len = None        # length of the token string (slots past it can never be stored)
         self.string_len_note = ""
@@ -254,7 +258,7 @@ class QuestInference:
         # the same constant or helper
         inc_count = defaultdict(int)
         for src in self.src.values():
-            for m in re.finditer(r'#\s*include\s+"([^"]+)"', src):
+            for m in re.finditer(r'#\s*include\s*"([^"]+)"', src):
                 inc_count[m.group(1).lower()] += 1
         all_defs = defaultdict(list)        # name -> [(type, value, comment, script)]
         for name, src in self.src.items():
@@ -545,8 +549,10 @@ class QuestInference:
                     self.not_followed += 1
                     # campaign key_expr is "campaign, name": only the name part becomes the pattern
                     kx = f["key_expr"].split(",", 1)[1] if f["sys"] == "campaign" and "," in f["key_expr"] else f["key_expr"]
-                    (self.unfollowed_sets if f["op"] == "set" else self.unfollowed_gets)[f["sys"]].append(
-                        (self.name_pattern(kx, al), script))
+                    pat = self.name_pattern(kx, al)
+                    (self.unfollowed_sets if f["op"] == "set" else self.unfollowed_gets)[f["sys"]].append((pat, script))
+                    if f["op"] == "set" and not fn.startswith("Delete"):     # a delete stores nothing to read
+                        self.unfollowed_typed[f["sys"]].append((pat, script, f.get("vtype") or "int", line_of(code, s)))
                     continue
                 f["line"] = line_of(code, s)
                 out.append((script, f))
@@ -929,9 +935,10 @@ class QuestInference:
     def name_pattern(expr, al, depth=0):
         """What names a run-time name could produce: "Q_" + GetTag(o)  ->  ^Q_.*$ ; an unknown variable -> anything.
 
-        Returns a regex string without ^/$ (callers use re.fullmatch): "Q_" + GetTag(o) -> "Q_.*". A variable is
+        Returns a regex string without ^/$ (callers use re.fullmatch): "Q_" + GetTag(o) -> "Q_.*";
+        "Q" + IntToString(n) -> "Q-?\\d+" (a piece that is one IntToString(...) call is a number). A variable is
         replaced by the patterns of up to 6 expressions assigned to it (3 levels deep). Used only to decide whether
-        a missing write *might* exist (_doubt_writes), never to invent a variable."""
+        a missing write *might* exist (_doubt_writes, runtime_writes), never to invent a variable."""
         e = expr.strip()
         if re.fullmatch(r"[A-Za-z_]\w*", e):
             if depth < 3 and al and e in al:
@@ -943,6 +950,10 @@ class QuestInference:
             piece = piece.strip()
             if re.fullmatch(STR_LIT, piece):
                 parts.append(re.escape(piece[1:-1]))
+            elif re.match(r"IntToString\s*\(", piece) and QuestInference._one_call(piece):
+                # a number as text: SetLocalString(o, IntToString(n), ...) writes "1", "2", ... - names a script
+                # then reads as literals (a tester's door script; the read was called never set as a string)
+                parts.append(r"-?\d+")
             elif re.fullmatch(r"[A-Za-z_]\w*", piece) and depth < 3 and al and piece in al:
                 parts.append("(?:" + QuestInference.name_pattern(piece, al, depth + 1) + ")")
             else:
@@ -950,10 +961,71 @@ class QuestInference:
         return "".join(parts) or ".*"
 
     @staticmethod
+    def _one_call(piece):
+        """Is piece exactly one call, name(...) with its closing bracket last (not `F(n) == 1 ? "a" : G(o)`)?"""
+        depth = 0
+        for k, ch in enumerate(piece):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return k == len(piece) - 1
+        return False
+
+    @staticmethod
+    @functools.lru_cache(maxsize=65536)
     def _pure_wildcard(pat):
-        """A name built entirely at run time ('.*'): it could be anything, so it says nothing about one name.
-        True when nothing but regex syntax is left after removing (?: ( ) . * ? + |, i.e. no literal part."""
-        return not re.sub(r"\(\?:|[().*?+|]", "", pat or "")
+        """A name built entirely at run time ('.*', or a bare number from IntToString: '-?\\d+'): it has no literal
+        text, so it says nothing about one name - any IntToString write would otherwise "explain" every numeric
+        name in the module (an independent review). True when nothing but regex syntax and number patterns is left
+        after removing them. Cached: the same few patterns are asked about thousands of times."""
+        return not re.sub(r"-\?\\d\+|\(\?:|[().*?+|]", "", pat or "")
+
+    ANY_PROBE = "\x01zq~\x01Qz"      # a name no script uses: a pattern that matches it matches anything
+
+    @staticmethod
+    @functools.lru_cache(maxsize=65536)
+    def _loose_probes(pat):
+        """Nonsense names to try on a pattern: ANY_PROBE alone, and with each single literal character of the
+        pattern before, after and inside it (at most 24 characters)."""
+        j = QuestInference.ANY_PROBE
+        chars = sorted(set(re.sub(r"-\?\\d\+|\(\?:|[().*?+|]|\\", "", pat)))[:24]
+        return (j,) + tuple(x for c in chars for x in (c + j, j + c, j + c + j))
+
+    @staticmethod
+    def _loose(pat, rx):
+        """Does this name pattern say (almost) nothing about one name? True with no literal text at all, or when it
+        still matches a nonsense name, alone or with any ONE of its literal characters added: ".*", "-?\\d+",
+        "(?:.*|@set.*).*", ".*S.*", "X.*". False for "Q_.*" or "Q-?\\d+" (two fixed characters or more must
+        be there). rx: the compiled pattern. Never raises."""
+        return QuestInference._pure_wildcard(pat) or any(rx.fullmatch(p) for p in QuestInference._loose_probes(pat))
+
+    def runtime_writes(self, sysname, key, vtype, same_scripts=()):
+        """Writes of value type `vtype` under a name built at run time that can be this name: [(script, line)].
+        The name's pattern must match the key. One with literal text ("Q_" + ...) counts anywhere in the module; one
+        with none (a variable nothing constant flows into, or a bare IntToString(n)) only in a script listed in
+        same_scripts - the scripts that read the name - since elsewhere it says nothing about this one name. A
+        A pattern whose literal text does not pin the name down is treated like one with none (_loose): literal
+        text in only one alternative ("(?:.*|@set.*).*" from `name = PREFIX + name`), or a single letter between
+        run-time parts (".*S.*") - on a real 4,900-script module one such library line "explained" 600 reads.
+        Deletes are not writes. Never raises."""
+        k = key.split("/", 1)[1] if sysname == "campaign" and "/" in key else key
+        comp = self.__dict__.setdefault("_doubt_re", {})      # compiled once, shared with _doubt_writes
+        out = []
+        for pat, script, vt, line in self.unfollowed_typed.get(sysname, ()):
+            if vt != vtype:
+                continue
+            if pat not in comp:
+                try:
+                    comp[pat] = re.compile(pat, re.S)
+                except re.error:
+                    comp[pat] = None                          # not a valid regex: counts as a match (doubt)
+            if script not in same_scripts and (comp[pat] is None or self._loose(pat, comp[pat])):
+                continue
+            if comp[pat] is None or comp[pat].fullmatch(k):
+                out.append((script, line))
+        return out
 
     def _doubt_writes(self, sysname, key, reads=False, skip_wildcards=False):
         """Run-time-named writes (or reads) of this system that could produce this name.
@@ -962,15 +1034,26 @@ class QuestInference:
         Returns the list of scripts (one entry per matching call). skip_wildcards ignores names with no literal part.
         A pattern that is not a valid regex counts as a match: when unsure, doubt (a warning, not an error)."""
         k = key.split("/", 1)[1] if sysname == "campaign" and "/" in key else key
+        memo = self.__dict__.setdefault("_doubt_memo", {})
+        mk = (sysname, k, reads, skip_wildcards)
+        if mk in memo:
+            return list(memo[mk])
+        # each pattern compiled once: re's own cache holds 512, and a big script package has thousands of run-time
+        # names asked about thousands of times (the PRC's sources: 60% of an analysis spent recompiling them)
+        comp = self.__dict__.setdefault("_doubt_re", {})
         hits = []
         for pat, script in (self.unfollowed_gets if reads else self.unfollowed_sets).get(sysname, ()):
             if skip_wildcards and self._pure_wildcard(pat):
                 continue
-            try:
-                if re.fullmatch(pat, k, re.S):
-                    hits.append(script)
-            except re.error:
+            if pat not in comp:
+                try:
+                    comp[pat] = re.compile(pat, re.S)
+                except re.error:
+                    comp[pat] = None      # not a valid regex: counts as a match (when unsure, doubt)
+            rx = comp[pat]
+            if rx is None or rx.fullmatch(k):
                 hits.append(script)
+        memo[mk] = tuple(hits)
         return hits
 
     def _key_is_parameter(self, code, pos, fn, args):

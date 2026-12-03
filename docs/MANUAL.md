@@ -124,7 +124,9 @@ older version's Build page says so instead of building without them, and refuses
   head model ships with the game"). Press **Detect** to look in the usual places (the
   `NWN_ROOT` environment variable, the default Steam library, the Beamdog Client). When one is found, the empty box
   says so, and **Detect** fills it in. While the box is empty, an analysis uses the first install found in those
-  places; with none found, the base game is not read and the Overview says so. GOG installs and Steam libraries on
+  places; with none found, the base game is not read and the Overview says so. The haks and talk tables the game
+  itself ships for its premium modules (`data\hk`, `data\tlk` in the install folder) are found from here too, only
+  read. GOG installs and Steam libraries on
   other drives are not searched: type or paste those. Examples:
   - Windows (Steam): `C:\Program Files (x86)\Steam\steamapps\common\Neverwinter Nights`
   - macOS (Steam): `~/Library/Application Support/Steam/steamapps/common/Neverwinter Nights`
@@ -138,6 +140,12 @@ older version's Build page says so instead of building without them, and refuses
   `bin`). The line above the boxes says whether it was found, and when it wasn't, what to do: download the zip for
   your system from github.com/niv/neverwinter.nim/releases, unzip it, then copy `nwn_script_comp` into `tools` or
   point this setting at the folder. Without it everything else works; only the compile check is skipped.
+- **Compiler include depth**: how deep `#include` chains may go when the toolkit compiles scripts (Validate, edits,
+  builds and their audits). Leave it blank for the compiler's default, 16 - the toolset's limit. If your scripts are
+  compiled with a higher limit (`nwn_script_comp --max-include-depth 32`, as some big script packages need), set the
+  same number here; otherwise those scripts fail with *INCLUDE TOO MANY LEVELS*, and its How to fix says to set it.
+  The Issues page's include-depth check judges by the same number. After changing it, press **Analyse again** (a
+  build asks for it) and Validate again.
 - **Log folders**: where the Log monitor looks. The label shows the folders it uses when you leave this empty.
 - **External tools** (optional): add any program you already use - a hak or 2da editor, an image viewer, a text
   editor - with **+ Add a tool**: a name, the program and the file types it opens (leave them empty to offer it for
@@ -359,6 +367,11 @@ archived; field-level detail for GFF files needs the real `.mod`.
 can work with the keyboard: Tab moves between links, buttons and rows, Enter (or Space) opens the one in focus, and
 Escape closes a dialog.
 
+**Searching.** Every search box finds plain text anywhere in a name, tag or text, upper or lower case. Use `*` (any
+characters) and `?` (one character) for a pattern the whole name must match, as in file names: `prc_*` finds names that
+start with `prc_`, `*aura?` names that end with "aura" and one more character, `*spell*hook*` names with both in that
+order. A dot, `%` or `_` is just that character. The **✕** at the right of a search box clears it.
+
 **Grouped lists.** Long lists are shown in groups so a big module doesn't bury you in rows. Each list has a
 **Group by** menu above it; each group is a fold-out card with a count (and a Critical/High badge when a member is
 high impact). Groups open when you click them, and stay open while you search. With only a few rows or groups they
@@ -398,8 +411,12 @@ tile counts real quests: those tracked in scripts (tokens, player variables) plu
 (some persistent worlds have no journal at all and track hundreds of quests in scripts). Settings kept by systems like
 DMFI are counted separately, not as quests (see 5.8).
 
-If haks or the base game were not read, a yellow **Not everything was read** note says so: some "missing" errors may
-then be things those provide, and anything they could use is kept as Review. **Load & performance** shows total size
+If haks or the base game were not read, a yellow **Not everything was read** note says so, and so does the Issues
+page: one error per hak that wasn't found, one warning when no game folder is set. While a hak is missing, the
+findings it may explain - a script, conversation, blueprint or include "not found", a tag no object has, an area with
+no `.are` - are notes that name the hak, not errors: fix the hak first (never delete "leftover" area files while a
+hak is missing - the area's `.are` may be in it). With only the game folder missing, names that look like the game's
+are notes and the rest stay errors that say "it may be there". Anything they could use is kept as Review. **Load & performance** shows total size
 now against after cleanup, the heaviest areas, objects with custom heartbeat scripts, and the largest files.
 
 **Module settings & variables** (a card on the Overview) shows what is switched on in the module itself:
@@ -511,6 +528,16 @@ Two things can make it look wrong:
   *toolset_unsaved* warning says so too), a hak the module does not list (add it under *Module Properties > Custom
   Content*), or your `development` folder.
 
+The same goes for a **missing script**, a missing **#include** and a **missing conversation**: when the toolset shows
+the file but the toolkit says it is not found, the detail's **Found elsewhere:** says where it is - the toolset's
+working folder, a hak the module does not list, your `development` folder, or *another module file in the same
+folder* (a copy saved under another name: check which file the toolset has open; only files whose name starts like
+the analysed module's are looked at, the 12 newest). **How to fix** then starts with what to do about that place.
+Accepting such an issue as by design, and a build's audit, ignore the *Found elsewhere* part. The Overview also names the module
+file the analysis read and when it was saved. If that file has been saved again since, the Overview says **The module
+was saved again after this analysis** with an **Analyse again** button: files added since then show as "not found"
+until you press it.
+
 Some issues are by design. Tick **By design** on an issue and add a note (for example "set by the DM tool at run
 time"). It is hidden (tick *show accepted* to see it again), left out of the counts on the menu and the Overview, and
 stays accepted when you re-analyse. If what the issue says changes, it comes back with *changed since you accepted it*
@@ -534,11 +561,17 @@ un-accepted and every refused row with its row number and why (an issue that no 
 no, or rows for one issue that disagree); nothing is saved until you press **Apply**.
 
 What is checked: missing or wrong-type scripts (for example a conversation condition with no `StartingConditional()`),
-uncompiled scripts, missing conversations, quests and blueprints, names that are too long, include cycles, broken
+uncompiled scripts, missing conversations, quests and blueprints, names that are too long, include cycles (a loop
+in which every file has code - a prototype, constant or variable - above its first `#include` into the loop compiles,
+since the compiler skips a file it has already started, and is only a note; otherwise the compiler stops with INCLUDE
+RECURSIVE, an error), broken
 talk-table references, 2da conflicts and stale 2das, 2da rows whose label doesn't match their line (`2da_row_label`),
 missing head models, symbolic links that were skipped (`symlink_skipped`, see 15), and **creature AI** problems
-(creatures whose combat events are empty or never reach the combat AI, so they ignore attacks). Each issue links to
-the thing it is about.
+(creatures whose combat events never reach the combat AI, so they ignore attacks - a warning; a creature with all
+four combat events empty is a note, as that is usually a faction holder or a cutscene actor; combat dummies and the
+"object" creatures - an appearance.2da row labelled as a dummy, or the game's `cmbtdummy` rows - are left out, they
+stand still on purpose). Each issue links to the thing it is about. Including one of the game's own scripts
+(`x3_inc_horse`...) is no note when the game folder was read; library checks follow such includes into the game's data.
 
 **Compiled scripts** are checked too, because the game runs the compiled `.ncs`, not the `.nss` source:
 - `ncs_damaged` (error): the `.ncs` is cut off, padded, has an unknown instruction, or jumps into the middle of an
@@ -570,18 +603,19 @@ includes are taken into account.
 that hold both a talk-table number and their own text (a custom talk-table line repeated word for word is left out:
 every player sees the same words, and the text is the fallback when the custom .tlk can't be loaded). The game shows the text to players whose game language has it
 and the talk-table line to everyone else, so players in other languages see different (often older) text. Where the
-text equals the talk-table line, remove the text; where it differs, set the number to -1. If all your players use one
-language, accept it as by design.
+text equals the talk-table line, remove the text; where it differs, set the number to -1. The module warning lists
+every file (most fields first, each linked) under *All N places*; `reports/locstrings.csv` has every field with its
+resref, field, number and both texts. If all your players use one language, accept it as by design.
 
 **Known NWN:EE pitfalls** are checked too (each one came up again and again on the community forums):
 
 | Category | What it means | What to do |
 |---|---|---|
 | `resref_case` | Blueprint names with capital letters. In EE, `GetResRef()` returns the name exactly as typed (1.69 returned lower case), so a script comparing it with lower-case text stops matching | Rename to lower case, or compare with `GetStringLowerCase(GetResRef(o))` |
-| `portrait_prefix` / `portrait_files` | A creature portrait that doesn't start with `po_`, or a row of the `portraits.2da` the game uses whose `po_<name><size>` pictures don't exist anywhere. Only the copy players get is read (a hak's or the module's, never an override folder's), and portraits the game's own table lists are left out (it lists some that were never shipped) when the NWN install folder is set; with a hak not loaded it is a note | Fix the name, or add the pictures to a hak |
+| `portrait_prefix` / `portrait_files` | A creature portrait that doesn't start with `po_`, or a row of the `portraits.2da` the game uses whose `po_<name><size>` pictures don't exist anywhere. Only the copy players get is read (a hak's or the module's, never an override folder's), and portraits the game's own table lists are left out (it lists some that were never shipped) when the NWN install folder is set; with a hak not loaded it is a note. Every row is under **All places** and in `reports/portraits_missing.csv` | Fix the name, or add the pictures to a hak. Rows whose pictures exist only as `po_<name>_<size>` while the row's BaseResRef has no underscore at its end are a finding of their own, `portrait_underscore`: the game adds the size letter straight after BaseResRef, so chosen through that row the portrait is blank, while an object that names the picture itself still shows it - add the underscore to the row. If rows you know show in game are listed, their pictures come from somewhere the toolkit can't read (a custom BIF, or a hak the module doesn't list) |
 | `area_tag` | An area with an empty tag (error: reported to crash saved-character reloads on a persistent world) or several areas sharing a tag (`GetObjectByTag` only finds one) | Give each area its own tag |
-| `include_depth` | An `#include` chain close to or over the compiler's limit of 64 | Flatten the chain |
-| `identifier_load` | A script whose includes bring in close to the compiler's limit of names (about 16,000 in EE; an approximate count) | Split the big include library |
+| `include_depth` | An `#include` chain at or close to the compiler's limit: 16 levels by default, as in the toolset (a chain of 16 included files stops it with *INCLUDE TOO MANY LEVELS*), or the number in Settings > Compiler include depth. The nesting is counted as the compiler pastes (each file once per script). A chain that is close to the limit through the game's own includes alone is a note - nothing in it is yours to change. A warning within two levels of the limit (14 and 15 at 16); when more than 25 scripts are that close (a big package), each is a note and one warning lists them, deepest first | Flatten the chain, or set the depth you compile with in Settings |
+| `identifier_load` | A script whose includes bring in over 90% of the compiler's limit of names (about 16,000 in EE; an approximate count). When more than 25 scripts are over it (a big package such as PRC), each is a note and one warning lists them all, most names first | Split the big include library |
 | `hak_size` | A hak close to or over the 2 GB limit | Split the hak |
 
 **Classes' feat tables.** Each class in `classes.2da` names its feat table (`FeatsTable`: `cls_feat_fight` and so on),
@@ -740,7 +774,9 @@ folder). Like a clean build, it counts the module and its haks only, not your ow
 
 ### 5.5 Duplicates
 Identical blueprints, scripts, conversations and assets; items with the same stats (only items that have at least one
-item property - keys, quest pages and other plain items differ by name and look alone, so they are never grouped);
+item property - keys, quest pages and other plain items differ by name and look alone, so they are never grouped;
+items that cast a spell, Unique Power included, group only with the same tag, since the tag picks their tag-based script
+or, for the game's dyes, the colour);
 shared tags; same names. A
 **keeper** is suggested: the in-use, compiled, most-referenced copy. Groups marked *mergeable* can be merged by the
 build. The others need a human decision, and the box under the group says why. Each member is its own file: the
@@ -792,13 +828,17 @@ column; `reports/area_variables.csv` one row per area variable.
 **The side panel for any game object.** Clicking an area, a blueprint (creature, item, placeable, door, store,
 trigger, encounter, waypoint, sound), a placed object or the module opens a panel that starts with:
 - **Scripts** - every event slot that names a script, by the name the toolset shows (a creature's `ScriptOnNotice` is
-  *OnPerception*), with *not found* on a script no module, hak or base-game copy was found for;
+  *OnPerception*), with *base game* on the game's own scripts (`x2_def_*`, `nw_c2_*`...) and *not found* on a script
+  no module, hak or base-game copy was found for;
 - **Variables** - the object's own variables with type and value (a placed copy shows its own, not the blueprint's);
   click one for every script that reads or sets it;
 - **Item scripts** (items only) - the tag-based script the game runs for the item (with the item events it handles:
   activated, equipped, acquired...), the module item events that run it, and every script or conversation that names
   the item's tag, with the line;
-- **Properties** - every other setting, lists (inventory, item properties, feats...) shown as counts.
+- **Properties** - every other setting, lists (inventory, item properties, feats...) shown as counts. An item also
+  gets **Item properties**: each property in words, as the game shows it (*Enhancement Bonus +3*, *Damage Bonus: Fire
+  1d6*), read from the item property tables (`itempropdef.2da` and the tables it names) of your haks, module or the
+  game. With no game folder set, a property is shown by its numbers.
 
 Changing page closes the side panel (if an editor in it holds unsaved text, you are asked first). Conversations are shown as
 readable dialogue trees with their conditions and actions, plus nodes that cannot be reached from the start.
@@ -874,8 +914,20 @@ only *areas overlap on the map* is Map-only.
 | set to Underground but outdoors (`area_underground_outdoor`) | warning | The area's Environment is Underground but the evidence says surface; names the evidence, the area's variables and every script line that asks `GetIsAreaAboveGround` (what the setting changes - sky boxes, map reveals, mounts...). The reverse (`area_above_ground_cave`, a cave set to Above ground) is a note |
 | one-way (`transition_one_way`), way back lands far away (`transition_return_far`), edges don't match (`transition_edge_mismatch`) | note | Worth a look, often intended |
 
-Minimap images are looked up the way players get them: haks in the module's order, the module, then the game.
-Your own override folder is left out on purpose - players don't have it.
+Areas, minimap images and tilesets are looked up the way players get them: haks in the module's order, the module,
+then the game. Your own override folder is left out on purpose - players don't have it. A module whose areas live in a
+hak (the game's premium modules do this) is drawn from the hak's copies.
+
+Only the areas the module lists (Module Properties > Areas, `Mod_Area_list`) are drawn and checked: a hak may carry
+other modules' areas, which the game never loads. A note above the map names the area files left out this way - check
+it if an area you expected is missing (a typo in the list, or an area never added to it).
+
+If a hak the analysis read has been moved, renamed, damaged or updated since, the map uses the next copy of each file
+(another hak, the module or the game) and a note above the map names the hak and what to do (put it back, restore a
+good copy, or **Analyse again**). Tiles of a tileset only that hak had are then grey, and the findings about files
+that hak held - *tileset missing*, *tile the tileset doesn't have*, *tile model missing*, *minimap image missing* - are
+notes, not errors, as the hak may have what is missing. Files the analysis never saw in it stay errors. Once the hak is
+back or changed, the map is drawn again the next time you open it.
 
 ### 5.8 Quest health
 Two tabs.
@@ -944,7 +996,10 @@ Three tabs, also in `reports/variables.csv`, `tag_lookups.csv` and `token_slots.
   - *read, never set*: a script reads it, but nothing sets it, so the read always gets 0 or "". This is only *info*
     when something outside could set it: the game or base-game scripts (`X2_…`, `NW_…`), a server plug-in, another
     module sharing the campaign database, or a name built at run time;
-  - *wrong type*: set as an int but read as a string (NWN keeps int, string, float, object and location variables apart);
+  - *wrong type*: set as an int but read as a string (NWN keeps int, string, float, object and location variables apart).
+    Not when a script also writes that type under a name built at run time that can be this name - a string stored
+    under `IntToString(n)` is the setter of a string read of `"1"` - then it is a note naming that line (*set under a
+    run-time name*). A name with no fixed text at all counts only in a script that reads the variable;
   - *capital letters differ*: `nDoneKobolds` set, `nDonekobolds` read (names are case-sensitive);
   - *similar name*: one letter away from a name that is set (a typo?);
   - *set, never read* (info).
@@ -953,7 +1008,9 @@ Three tabs, also in `reports/variables.csv`, `tag_lookups.csv` and `token_slots.
   carried), *tag given at run time* (`CreateObject(…, "NEWTAG")`, `CreateItemOnObject(…, "NEWTAG")`, `CopyObject`, `SetTag`;
   on the Issues page such a lookup is a note naming the script, not a warning - but only when something runs that
   script: a tag only a script nothing runs gives stays a warning that names it), *only on an unused blueprint* (the lookup
-  finds nothing), *capital letters differ* (tags are case-sensitive), *no such tag*.
+  finds nothing), *capital letters differ* (tags are case-sensitive), *no such tag*. A tag that is the name of one of
+  the game's own item blueprints (players can carry the game's items in from other modules) is a note on the Issues
+  page, not a warning.
 - **Token slots**: every slot of the module's quest-token string(s) with a coloured map. For each slot: the names that
   use it, the values set, who sets it and who reads it, and statuses *used*, *shared* (two names on one slot), *read,
   never set*, *set, never read*, *named, unused* and **free**, so you can pick a free slot for a new quest. A module can
@@ -1025,7 +1082,9 @@ What costs a persistent-world server CPU, and players bandwidth. Also in `report
   scripts (every 6 seconds, forever) and the standard AI heartbeat, placeables, placeables that could be Static, items and
   huge inventories, with a load score to sort by.
 - **Findings**:
-  - crowded areas (more than 60 creatures) and areas with more than 10 custom heartbeats;
+  - crowded areas (more than 60 creatures) and areas with more than 10 custom heartbeats (How to fix names the
+    heartbeat scripts with how many objects run each; *All N places* lists every object: script, name, [blueprint
+    resref], tag);
   - heartbeat scripts that walk every object or player (`GetFirstObjectInArea`…);
   - empty heartbeat scripts (they still fire; clear the event instead);
   - `DelayCommand` inside a loop (one queued action per pass), and functions that reschedule themselves with
@@ -1129,7 +1188,10 @@ extracted files; the hak itself and any backups are kept.
   description is carried over. A rebuild is written uncompressed, even when the original used EE's compressed format.
 - **Add to hak folder…** (on a verified rebuild) is the only step that touches your hak folder, and it only ever
   *adds* a file:
-  1. It checks the build is verified, that nothing was staged after it, and that the hak on disk hasn't changed.
+  1. It checks the build is verified, that nothing was staged after it, and that the hak on disk hasn't changed. A
+     hak from the game's own data folder (the haks the game ships with its premium modules) is refused, and so is
+     **Restore** for it: the toolkit never writes into the game's folders. Copy the rebuild from the project's builds
+     folder into your own hak folder instead.
   2. It copies the rebuild into the hak's folder under its new name and checks the copy. If a file with that name is
      already there, nothing is written. The original hak is never touched.
   3. **The module is pointed at the new name**: the hak list in `module.ifo` of the linked analysis is changed as an
@@ -1354,7 +1416,7 @@ took), a progress bar and the time left. Most of a build is the audit, which re-
 module, so the first estimate comes from how long this module's analysis took; later builds use the previous
 build's step times.
 
-The build refuses an output that could overwrite the original module, and only ever replaces a folder or `.mod` an
+The build refuses an analysis made by a toolkit older than 1.5.12 (its script include and area checks differ from the audit's: press **Analyse again** first) or one whose area checks failed (the message says why), or one made with a different Settings > Compiler include depth, and an output that could overwrite the original module, and only ever replaces a folder or `.mod` an
 earlier toolkit build made. A plan naming things that don't exist is reported in the change log. **Stop** (on the job
 log) stops a build at the next safe point; the build is then incomplete - build again before using it. An empty,
 unnamed entry some modules carry (the game ignores it) is dropped with a note.

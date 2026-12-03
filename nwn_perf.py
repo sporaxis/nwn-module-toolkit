@@ -297,6 +297,7 @@ def run(db, g, live):
             rows[rel]["encounter_max"] += int(val)
     # heartbeats (placed objects, areas, module)
     hb_scripts = defaultdict(list)     # script -> [owner nodes]
+    area_custom_hb = defaultdict(list)  # area -> [(script, placed object node)] for its custom heartbeats
     creature_hb = set()                # (script, owner) pairs that are a creature's heartbeat (ScriptHeartbeat)
     # the graph's event edges carry the event field name in `via` (OnHeartbeat for objects, ScriptHeartbeat
     # for creatures, Mod_OnHeartbeat for the module)
@@ -310,6 +311,8 @@ def run(db, g, live):
             area = src.split(":", 2)[1]
             if area in rows:
                 rows[area]["ai_heartbeats" if _is_standard(script) else "custom_heartbeats"] += 1
+                if not _is_standard(script):
+                    area_custom_hb[area].append((script, src))
     sources = {nm.lower(): src for nm, src in db.execute("SELECT name, source FROM scripts WHERE source IS NOT NULL")}
     code_of = {}
 
@@ -405,7 +408,13 @@ def run(db, g, live):
         static_total += 1
         if area in rows:
             rows[area]["static_candidates"] += 1
-    # per-area findings
+    # per-area findings; the placed objects' names, blueprint resrefs and tags, to name them
+    obj_of = {}
+    hb_nodes = {src for v in area_custom_hb.values() for _s, src in v}
+    for nd, nm_, tpl, tag in db.execute("SELECT node, name, template, tag FROM objects WHERE is_blueprint=0 AND node "
+                                        "LIKE 'inst:%'"):
+        if nd in hb_nodes:
+            obj_of[nd] = (nm_ or "", (tpl or "").lower(), tag or "")
     for area, r in rows.items():
         if r["creatures"] > AREA_CREATURES_WARN:
             findings.append(dict(severity="warning", category="perf_spawn_density", node=r["node"], label=r["area"],
@@ -413,9 +422,24 @@ def run(db, g, live):
                                         "encounters) - every one runs AI and heartbeats; spawn them when players arrive",
                                  count=r["creatures"]))
         if r["custom_heartbeats"] > AREA_CUSTOM_HB_WARN:
+            # which scripts, on which objects (a tester: "useful if it told me the name of the heartbeat script or the
+            # resrefs of the offending objects"): `scripts` (name -> count, most first) for How to fix, `places` one
+            # line per object - name [blueprint resref] tag - for the Issues page's list. The detail is unchanged, so
+            # earlier "by design" ticks still match.
+            per = defaultdict(list)
+            for script, src in area_custom_hb.get(area, ()):
+                per[script].append(src)
+            places = []
+            for script in sorted(per, key=lambda k: (-len(per[k]), k)):
+                for src in per[script]:
+                    nm_, tpl, tag = obj_of.get(src, ("", "", ""))
+                    places.append(f"{script}: {nm_ or tag or src.split(':', 2)[-1]}"
+                                  + (f" [{tpl}]" if tpl else "") + (f" tag {tag}" if tag and tag != nm_ else ""))
             findings.append(dict(severity="warning", category="perf_area_heartbeats", node=r["node"], label=r["area"],
                                  detail=f"{r['custom_heartbeats']} placed objects run custom heartbeat scripts here (each every 6 s)",
-                                 count=r["custom_heartbeats"]))
+                                 count=r["custom_heartbeats"],
+                                 scripts={k: len(per[k]) for k in sorted(per, key=lambda k: (-len(per[k]), k))},
+                                 places=sorted(places, key=lambda x: (-len(per[x.split(":", 1)[0]]), x))[:500]))
         if r["static_candidates"] >= STATIC_AREA_INFO:
             findings.append(dict(severity="info", category="perf_static_candidates", node=r["node"], label=r["area"],
                                  detail=f"{r['static_candidates']} placeables here could be ticked Static (not usable, no "

@@ -96,8 +96,10 @@ REANALYSE = [
          what="Every area setting and the area's own variables on the Areas page and in reports/areas.csv"),
     # map_checks 1: area transitions, minimap images that don't exist and areas set to Underground by mistake, on the
     # Issues page (nwn_minimap.map_checks); the Map page itself draws from the index and needs no re-analysis
-    dict(key="map_checks", since="1.5.3",
-         what="Area transition checks, missing minimap images and areas set to Underground by mistake on the Issues page"),
+    # map_checks 2 (1.5.12): areas kept in a hak are checked too (only the areas module.ifo lists)
+    dict(key="map_checks", since="1.5.3", value=2,
+         what="Area transition checks, missing minimap images and areas set to Underground by mistake on the Issues "
+              "page - also for areas kept in a hak"),
     # missing_bp_notes 1: a missing blueprint's detail counts its placed copies and names where else the file is (the
     # toolset's temp0, an unlisted hak, the development folder: nwn_index.find_missing_elsewhere); toolset_unsaved
     dict(key="missing_bp_notes", since="1.5.5",
@@ -109,6 +111,11 @@ REANALYSE = [
          what="Holes in an area's tiles: tiles the tileset doesn't have, tile models nobody has, empty tile positions"),
     dict(key="class_feats", since="1.5.6",
          what="The classes' feat tables (cls_feat_*.2da): empty rows, feats that don't exist, feats with no name"),
+    # module_file 1: the module file read and its size/time (Overview: "saved again after this analysis")
+    dict(key="portrait_rules", since="1.5.13",
+         what="Portrait rows whose pictures exist only as po_<name>_<size> are a finding of their own"),
+    dict(key="module_file", since="1.5.13",
+         what="Which module file was read and when it was saved; missing scripts, includes and conversations say where else the file is"),
     dict(key="palette_notes", since="1.5.6",
          what="Blueprints in no palette category listed as notes on the Issues page"),
     # include_notes 1: a missing #include is a note naming the haks module.ifo lists but the analysis didn't find
@@ -119,15 +126,19 @@ REANALYSE = [
     dict(key="override_edges", since="1.5.7",
          what="Server override folders (Overview) and an audit that tells the override's references from the module's"),
     # same_stats_rules 1: "same stats, different name/look" only among items with a property (keys, pages never)
-    dict(key="same_stats_rules", since="1.5.8",
-         what="Duplicates: no more 'same stats' groups of keys and pages (only items with a property are grouped)"),
+    # same_stats_rules 2 (1.5.12): items that cast a spell group only with the same tag (dyes)
+    dict(key="same_stats_rules", since="1.5.8", value=2,
+         what="Duplicates: no more 'same stats' groups of keys, pages or dyes (only items with a property are "
+              "grouped, and items that cast a spell only with the same tag)"),
     dict(key="locstring_rules", since="1.5.9",
          what="Text fields holding both a talk-table number and their own text (wrong text for other game languages); "
               "fewer false 'stale compiled script' and 'not compiled' warnings"),
     dict(key="runtime_tag_rules", since="1.5.10",
          what="Tag lookups of tags a script gives at run time (CreateItemOnObject, SetTag...) as notes, and portrait "
               "rows the game itself ships left out"),
-    dict(key="library_include_rules", since="1.5.11", value=2,
+    # 4 (1.5.12): include chains judged at the compiler's real nesting limit (16, or Settings > Compiler include
+    # depth) - it was 64, so chains 16-63 deep went unreported
+    dict(key="library_include_rules", since="1.5.11", value=4,
          what="Include libraries judged by the scripts that compile with them (no missing-include errors for "
               "libraries whose users include what they need); fewer false stale compiled scripts"),
 ]

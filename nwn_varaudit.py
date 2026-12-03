@@ -3,7 +3,10 @@ nwn_varaudit.py - variable, tag and token audit.
 
 Variables (local, campaign database, and helper pairs such as SetPLocalInt / SetQuestToken), from every script, plus the
 variables builders type into the toolset (the VarTable of blueprints, placed objects, areas and the module):
-  read_never_set   a script reads it, but no script, toolset variable or run-time-built name ever sets it
+  read_never_set   a script reads it, but no script or toolset variable sets it (a note when a run-time-built name
+                   with matching literal text might)
+  runtime_set      no fixed-name setter of its type, but a write of that type under a name built at run time can be
+                   it: SetLocalString(o, IntToString(n), ...) sets the "1" that GetLocalString(o, "1") reads (a note)
   set_never_read   it is set but nothing reads it (bookkeeping, or read outside the module)
   type_mismatch    set as one type, read as another (NWN keeps int / string / float / object variables apart:
                    SetLocalInt(o, "X", 1) then GetLocalString(o, "X") always gives "")
@@ -134,8 +137,10 @@ def audit_variables(qi, facts, toolset):
     qi: the _AuditInference that produced the facts (used for run-time-name doubt); facts: [(script, fact)] from
     qi.facts(); toolset: toolset_variables() rows (each counts as a set of a local variable).
     Journal entries and token slots are skipped here (tokens have audit_tokens).
-    Finding precedence for a read-never-set variable: type_mismatch, then case_twin, then a run-time-named write
-    that could match (info), then engine-like name (info), campaign (info), else warning. similar_name is added on
+    Finding precedence for a variable read but never set under its own name and type: a write of its type under a
+    run-time name that can be it (runtime_set, info - checked first: with one, another type's setters are a separate
+    variable, not a mismatch; a case twin with no other-type setter still wins), then type_mismatch, then case_twin, then a run-time-named write with matching literal
+    text of any type (info), then engine-like name (info), campaign (info), else warning. similar_name is added on
     top when no type/case explanation was found. Returns the rows, warnings first."""
     vars_ = {}
 
@@ -195,7 +200,18 @@ def audit_variables(qi, facts, toolset):
             # a name built entirely at run time ("sVar" from a parameter) could be anything - it doesn't cast doubt
             # on every single variable; only writes with a matching literal part do
             dyn = qi._doubt_writes(sysname, key, skip_wildcards=True)
-            if typed:
+            # a write of THIS type under a name built at run time that can be this name: SetLocalString(o,
+            # IntToString(n), ...) sets "1", "2", ... which the same script reads as literals. With one, the other
+            # type's fixed-name setters are not the only setters, so the read is no mismatch (a tester's false
+            # positive: an int "1" set in the toolset on some waypoint, a string "1" set three lines below the read)
+            rt = qi.runtime_writes(sysname, key, vt, same_scripts={r["script"] for r in e["reads"]})
+            if rt and (typed or not twins):       # a differently-capitalised twin that IS set stays the finding
+                at = ", ".join(f"{s_}:{ln}" for s_, ln in sorted(set(rt))[:3])
+                findings.append(dict(kind="runtime_set", level="info", text=(
+                    f"no script sets this exact name as {vt}, but a {vt} write with a name built at run time can "
+                    f"({at})" + (f"; the same name is also set as {', '.join(sorted(x['vtype'] for x in typed))} "
+                                 "elsewhere, which is a separate variable" if typed else ""))))
+            elif typed:
                 # where the other type is set: script lines and toolset variables (a blueprint's or placed object's
                 # Variables) - a tester could not find where from the issue alone
                 where = []

@@ -202,8 +202,12 @@ def _perf_inventory(i):
 
 
 def _perf_area_hb(i):
-    return ("Replace per-object heartbeats with one area heartbeat or trigger/OnEnter-driven logic, or disable them "
-            "while no player is in the area (check GetFirstPC / area player count).")
+    sc = i.get("scripts") or {}
+    named = ("The heartbeat scripts here: " + ", ".join(f"{k} ({v} object{'s' if v != 1 else ''})"
+                                                       for k, v in list(sc.items())[:8])
+             + (" ..." if len(sc) > 8 else "") + " (every object is listed with the issue). ") if sc else ""
+    return (named + "Replace per-object heartbeats with one area heartbeat or trigger/OnEnter-driven logic, or disable "
+            "them while no player is in the area (check GetFirstPC / area player count).")
 
 
 def _perf_heavy_hb(i):
@@ -263,7 +267,10 @@ FIXES = {
     "not_compiled": lambda i: ("Compile the script (toolset Build > Compile, or set the official compiler in Settings "
                                "and use Validate) - until then the game runs no/old code for it."),
     "parse_error": lambda i: "Open the file in the toolset and re-save it; if it still fails, it is damaged - restore it from a backup.",
-    "include_cycle": lambda i: "Remove one #include from the loop (includes must not include each other).",
+    "include_cycle": lambda i: ("Nothing has to change: it compiles as it is. Removing one #include from the loop "
+                                "keeps it that way when someone moves an #include line." if i.get("severity") == "info"
+                                else "Remove one #include from the loop (includes must not include each other), or "
+                                     "put code (a prototype or constant) above the #include in each file of it."),
     "include_via_users": lambda i: ("Nothing is broken: every script that includes this library includes the "
                                     "libraries named first. To let it stand on its own (a new script that includes "
                                     "only it would not compile), add those #include lines at its top - or accept "
@@ -277,15 +284,28 @@ FIXES = {
                                  "Where the text is the same as the talk-table line, remove the text and keep the "
                                  "number (every language then shows its own translation); where it differs, set the "
                                  "number to -1 (none) so everyone sees your text. Do it in a GFF editor, or in the "
-                                 "toolset's localised-string editor (the ... button beside the field). If all your "
-                                 "players share one language, accept this as by design."),
+                                 "toolset's localised-string editor (the ... button beside the field). The ones that "
+                                 "repeat the talk-table line can be removed for you: Build & audit > tick \"also remove "
+                                 "... repeated text(s)\". The files are under All N places; every field (file, resref, "
+                                 "field, number, both texts) is in reports/locstrings.csv. If all your players share "
+                                 "one language, accept this as by design."),
     "broken_strref": lambda i: ("Type the text into the field in the toolset (so it no longer depends on the talk "
                                 "table), or add the string to the custom .tlk."),
     "resref_case": lambda i: ("Rename the blueprint to lower case (Find & replace, file name), or compare with "
                               "GetStringLowerCase(GetResRef(o)) in scripts."),
     "portrait_prefix": lambda i: "Use a portrait ResRef that starts with po_ (the game adds the size letter).",
-    "portrait_files": lambda i: "Add the po_<name>h/l/m/s/t pictures to a hak, or remove the portraits.2da row.",
-    "include_depth": lambda i: "Flatten the #include chain (move shared functions into one include).",
+    "portrait_underscore": lambda i: ("Add the underscore to the end of each row's BaseResRef in portraits.2da "
+                                      "(plc_fish01 -> plc_fish01_), or rename the pictures to po_<name><size>. All "
+                                      "places lists every row. If you only ever set these portraits on objects by "
+                                      "picture name and never pick them from the list, tick By design."),
+    "portrait_files": lambda i: ("Add the po_<name>h/l/m/s/t pictures to a hak, or remove the portraits.2da rows. "
+                                 "Every row is in reports/portraits_missing.csv (the first 1,000 also under All "
+                                 "places). If you "
+                                 "know a few of them show in game, their pictures come from somewhere the toolkit "
+                                 "can't read - a custom BIF (not read yet) or a hak the module doesn't list."),
+    "include_depth": lambda i: ("Flatten the #include chain (move shared functions into one include), or - if you "
+                                "compile with a higher --max-include-depth - set the same number in Settings > "
+                                "Compiler include depth and Analyse again."),
     "identifier_load": lambda i: "Split the big include library so each script includes only what it uses.",
     "hak_size": lambda i: "Split the hak into two (the Hak editor can move files into a new hak).",
     "2da_hak_vs_hak": lambda i: ("Decide which hak's version should win and remove or merge the other copy (Hak editor "
@@ -331,7 +351,8 @@ FIXES = {
     "ncs_stale": lambda i: ("Compare first: Script panel > Show compiled code shows what the game runs now. If that "
                             "text is old, recompile the script; if it is right, the .ncs may have been compiled against "
                             "a hak or a nwscript.nss this analysis didn't load - then leave it."),
-    "2da_row_label": lambda i: ("Renumber the first column to match the line positions (2da editor), then check anything "
+    "2da_row_label": lambda i: ("Every such row is in the Hak catalogue (open the 2da; the row label column) and "
+                                "reports/hak_catalogue.csv. Renumber the first column to match the line positions (2da editor), then check anything "
                                 "that counted by the old labels."),
     "source_missing": lambda i: ("Put the hak or override folder back where the analysis found it (or fix the path in "
                                  "Settings / Overview), then Analyse again."),
@@ -361,7 +382,11 @@ def fix_for(issue):
     fn = FIXES.get(issue.get("category", ""))
     if fn:
         try:
-            return fn(issue)
+            fix = fn(issue)
+            # any finding that says a hak or the game wasn't loaded starts with "load it first" - also the ones
+            # whose own advice would be wrong until then (area_without_are: "delete the leftover files")
+            hint = _missing_hint(issue.get("detail"))
+            return fix if not hint or fix.startswith(hint) else hint + "Only then: " + fix
         except Exception:  # noqa - advice must never break the report
             pass
     cat = (issue.get("category") or "").replace("_", " ")

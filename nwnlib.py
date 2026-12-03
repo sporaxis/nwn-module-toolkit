@@ -979,6 +979,60 @@ class Erf:
                 fh.write(self.read(e))
 
 
+ERF_NAMES_MAX = 500000      # entries erf_names reads; the largest real haks hold tens of thousands
+
+
+def erf_names(path, cap=ERF_NAMES_MAX):
+    """The file names ("resref.ext", lower case) an ERF's key table lists, or None when the file is not an ERF,
+    damaged, a link, a cloud-only placeholder, or lists more than `cap` entries.
+
+    For searches that only ask "does this file have x?" in files nobody chose to analyse (other module files in the
+    folder, haks the module doesn't list): Erf() builds an object per entry, and a sparse 4 KB file claiming four
+    million entries cost 1.3 GB that way (an adversarial pass). Here only the key table is read, 24 or 44 bytes an
+    entry, after the same "the table fits in the file" check; no entry's data is touched. Symbolic links are not
+    followed (the toolkit's rule for module and hak folders). Read-only; never raises."""
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        # a OneDrive / cloud placeholder (offline or recall-on-access: Windows file attributes 0x1000 / 0x400000)
+        # would be downloaded whole just to read its table: passed over
+        if getattr(os.stat(path), "st_file_attributes", 0) & 0x401000:
+            return None
+        with open(path, "rb") as fh:
+            hdr = fh.read(160)
+            if len(hdr) < 160 or hdr[4:8] not in (b"V1.0", b"E1.0"):
+                return None
+            ecount = struct.unpack_from("<I", hdr, 16)[0]
+            key_off, res_off = struct.unpack_from("<2I", hdr, 24)
+            e1 = hdr[4:8] == b"E1.0"
+            ksz, rsz = (44, 16) if e1 else (24, 8)           # key and resource entry sizes (see Erf)
+            fsize = os.fstat(fh.fileno()).st_size
+            # both tables must fit, exactly as Erf requires: a file Erf (and the game) refuses is never cited
+            if ecount > cap or key_off + ecount * ksz > fsize or res_off + ecount * rsz > fsize:
+                return None
+            fh.seek(key_off)
+            kt = fh.read(ecount * ksz)
+        out = set()
+        for i in range(ecount):
+            base = i * ksz
+            (rtype,) = struct.unpack_from("<H", kt, base + 20)
+            if rtype == 0xFFFF:
+                continue
+            resref = decode_text(kt[base:base + 16].split(b"\0", 1)[0]).lower()
+            if safe_resref(resref):
+                out.add(f"{resref}.{RESTYPES.get(rtype, f't{rtype}')}")
+        return out
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def shown_name(name):
+    """A file or folder name made safe to put into report text: a name with bytes that are not valid text (Linux
+    allows any byte; Python reads them as lone surrogates) can't be written as UTF-8 and stopped report.json being
+    written half way (an adversarial pass). Those characters become "?". Never raises."""
+    return str(name).encode("utf-8", "replace").decode("utf-8", "replace")
+
+
 # The toolkit's tools folder (third-party programs such as neverwinter.nim's), searched by find_tool before PATH.
 TOOLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
 

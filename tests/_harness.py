@@ -62,6 +62,7 @@ WORKSPACE = os.path.join(SESSION, "ws")                  # not created: some che
 NO_COMPILER = os.path.join(SESSION, "no_compiler", "nwn_script_comp")
 os.environ["NWN_WORKSPACE"] = WORKSPACE
 os.environ["NWN_SCRIPT_COMP"] = NO_COMPILER
+os.environ.pop("NWN_MAX_INCLUDE_DEPTH", None)   # a developer's own include depth must not change what tests see
 TIMING = os.environ.get("NWN_TEST_TIMING") == "1"
 
 

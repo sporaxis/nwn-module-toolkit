@@ -110,9 +110,22 @@ def _run(a, name, out):
     import nwn_dashboard
     st = nwn_dashboard.settings()
     marker = os.path.join(out, nwn_dashboard.INCOMPLETE)   # unfinished until the analysis pass completes
+    # the game folder: given, saved in Settings, or - as the dashboard does - one found in the usual places (the
+    # "no install folder" warning must mean none was found). Chosen once: a resumed --budget run reuses the first
+    # run's choice from the marker, so one index is never read with two different game folders (a second pass)
+    root = a.nwn_root or st["nwn_root"] or next(iter(nwn_dashboard.default_nwn_roots()), None)
     if not os.path.exists(marker):          # a resumed --budget run keeps the first run's marker (and start time)
         with open(marker, "w", encoding="utf-8") as fh:
-            json.dump(dict(module=os.path.abspath(a.module), started=time.strftime("%Y-%m-%d %H:%M:%S")), fh)
+            json.dump(dict(module=os.path.abspath(a.module), started=time.strftime("%Y-%m-%d %H:%M:%S"),
+                           nwn_root=root or ""), fh)
+    else:
+        try:
+            with open(marker, encoding="utf-8") as fh:
+                first = json.load(fh)
+            if isinstance(first, dict) and "nwn_root" in first and not a.nwn_root:
+                root = first["nwn_root"] or None
+        except (OSError, ValueError):
+            pass
     done = os.path.join(out, "index.done")
     if not (a.budget and os.path.exists(done)):
         # The install/user folders saved in the dashboard's Settings fill in whatever the command line leaves out.
@@ -126,7 +139,7 @@ def _run(a, name, out):
         if new:
             extra = nwn_index.save_extra_overrides(out, extra + new)
         r = nwn_index.run_index(a.module, a.hak, None, a.tlk, out, write_json=not a.no_json,
-                                nwn_root=a.nwn_root or st["nwn_root"] or None,
+                                nwn_root=root,
                                 nwn_user=a.nwn_user or st["nwn_user"] or None, time_budget=a.budget,
                                 extra_overrides=extra)
         if r is None:

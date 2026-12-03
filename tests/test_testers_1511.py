@@ -161,12 +161,24 @@ def audit_case(tmp):
             i.pop("lacking", None)
     rep.pop("library_include_rules", None)
     json.dump(rep, open(rp, "w", encoding="utf-8"))
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            nwn_build.build(out, dict(delete=[], merge=[]), name="aud2", verbose=False,
+                            audit_kwargs=dict(compiler=h.NO_COMPILER))
+        refused = ""
+    except ValueError as e:
+        refused = str(e)
+    # 1.5.12: an analysis from before the include rules the audit applies is not built at all - treating its findings
+    # as "older version" let a real break through (an adversarial pass)
+    check("build: an analysis made before the current include rules is refused (Analyse again first)",
+          "Press Analyse again" in refused, refused)
+    rep["library_include_rules"] = 4       # the older wording alone (a tick, or a hand-copied report) still matches
+    json.dump(rep, open(rp, "w", encoding="utf-8"))
     with contextlib.redirect_stdout(io.StringIO()):
         log2 = nwn_build.build(out, dict(delete=[], merge=[]), name="aud2", verbose=False,
                                audit_kwargs=dict(compiler=h.NO_COMPILER))
     r2 = {c["id"]: c for c in log2["audit"]["checks"]}["references"]
-    check("audit: an original analysed by 1.5.10 (older wording) is not a NEW error for the same library",
-          r2["status"] == "PASS", r2)
+    check("audit: the 1.5.10 wording of the same library finding is not a NEW error", r2["status"] == "PASS", r2)
     import nwn_sheets
     old_entry = {"sig": "calls Helper() which is defined in 'lib_def' but does not #include it (will not compile "
                         "unless the function exists elsewhere).", "note": ""}
@@ -391,9 +403,14 @@ def third_pass(tmp):
     r_["issues"] = [i for i in r_["issues"] if i["category"] != "missing_include"]   # as 1.5.10: only a note
     r_.pop("library_include_rules", None)
     json.dump(r_, open(rp, "w", encoding="utf-8"))
-    ref = _noop_build(out, "c_old")["references"]
-    check("audit: a library finding an older analysis never made is a WARN asking to analyse again, not a FAIL",
-          ref["status"] == "WARN" and any("Analyse again" in e for e in ref["evidence"]), ref)
+    try:
+        _noop_build(out, "c_old")
+        why = ""
+    except ValueError as e:
+        why = str(e)
+    # (1.5.11 built it and called such findings a WARN; 1.5.12 asks for Analyse again first - an adversarial pass)
+    check("build: an analysis made before the current include rules is refused, asking to Analyse again",
+          "Press Analyse again" in why, why)
 
 
 def feedback_1106(tmp):

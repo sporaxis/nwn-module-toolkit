@@ -588,6 +588,16 @@ def check_tlk_target(tlk_path, out_dir):
 
 def build(analysis_dir, plan, out_dir=None, name=None, run_audit=True, verbose=True, audit_kwargs=None, stop=None,
           progress=None):
+    """Write the clean module described by `plan`, then audit it (see _build for the arguments and the result). The
+    compiler include depth is read once and pinned for the whole build and its audit (nwn_compile.pinned_depth), so
+    Settings saved while the build runs can't make its compiles and checks judge at different limits."""
+    import nwn_compile
+    with nwn_compile.pinned_depth(nwn_compile.include_depth()):
+        return _build(analysis_dir, plan, out_dir, name, run_audit, verbose, audit_kwargs, stop, progress)
+
+
+def _build(analysis_dir, plan, out_dir=None, name=None, run_audit=True, verbose=True, audit_kwargs=None, stop=None,
+           progress=None):
     """Write the clean module described by `plan`, then audit it. The pipeline is in the module docstring.
 
     analysis_dir: the analysis folder of the ORIGINAL module (report.json, index.sqlite, edits/).
@@ -622,6 +632,39 @@ def build(analysis_dir, plan, out_dir=None, name=None, run_audit=True, verbose=T
         raise ValueError("the campaign database loaded on the Database page changed since this analysis (or was loaded "
                          "after it): what it names may be on the Safe to delete list. Press Analyse again, check the "
                          "list, then build. Nothing was changed.")
+    # an analysis made before the include rules the audit now applies (library_include_rules 4, 1.5.12) can't be
+    # compared fairly: its findings would differ from the clean re-analysis's for reasons the build didn't cause, and
+    # treating them all as "older version" let a real break through (an adversarial pass) - so Analyse again first
+    if (rep.get("library_include_rules") or 0) < 4:
+        raise ValueError("this analysis was made by an older version of the toolkit, whose script include checks differ "
+                         "from the ones the build audit uses now. Press Analyse again (Overview), then build. Nothing "
+                         "was changed.")
+    # the build compiles, and its audit judges include chains, at the current include depth: the original must have
+    # been analysed at the same one, or a chain the build didn't touch reads as new (or a new one as old)
+    import nwn_compile
+    if nwn_compile.parse_depth(rep.get("include_depth_limit")) != nwn_compile.include_depth():
+        raise ValueError(f"Settings > Compiler include depth is {nwn_compile.include_depth()} now, but this analysis "
+                         f"was made with {rep.get('include_depth_limit') or 'an older version'}: the build audit would "
+                         "compare include chains judged at different limits. Press Analyse again (Overview), then "
+                         "build. Nothing was changed.")
+    # portrait_rules 2 (1.5.13): rows whose pictures exist only with an underscore are a finding of their own. An
+    # older analysis counted them among "no picture", so the clean re-analysis would show the same rows as a new
+    # warning (a second adversarial pass): Analyse again first.
+    if (rep.get("portrait_rules") or 0) < 2:
+        raise ValueError("this analysis was made by an older version of the toolkit, whose portrait checks differ from "
+                         "the ones the build audit uses now. Press Analyse again (Overview), then build. Nothing was "
+                         "changed.")
+    # the same for the area checks (map_checks 2, 1.5.12: areas kept in a hak are checked too): treating the clean
+    # module's new findings as "older version" let a broken transition through as a warning (a second adversarial
+    # pass). An analysis whose map checks failed can't vouch for transitions at all.
+    if (rep.get("map_checks") or 0) < 2:
+        err = (rep.get("map_summary") or {}).get("error")
+        raise ValueError(("this analysis's area checks failed (" + str(err)[:200] + "), so the build audit could not "
+                          "compare area transitions. Press Analyse again (Overview); if it fails again, the message "
+                          "names the cause." if err else
+                          "this analysis was made by an older version of the toolkit, whose area checks differ from "
+                          "the ones the build audit uses now. Press Analyse again (Overview), then build.")
+                         + " Nothing was changed.")
     db = sqlite3.connect(os.path.join(analysis_dir, "index.sqlite"))
     meta_ = dict(db.execute("SELECT key, value FROM meta").fetchall())
     module_path = meta_["module_path"]
@@ -681,7 +724,8 @@ def build(analysis_dir, plan, out_dir=None, name=None, run_audit=True, verbose=T
     deletable = {d["node"]: d for d in rep["deletions"]}
     groups = {g["id"]: g for g in rep["duplicates"]}
     log = dict(module=module_path, output=target, started=time.strftime("%Y-%m-%d %H:%M:%S"),
-               deleted=[], merged=[], rewritten=[], refused=[], warnings=[], edited=[], added=[])
+               deleted=[], merged=[], rewritten=[], refused=[], warnings=[], edited=[], added=[],
+               include_depth=nwn_compile.include_depth())   # the depth this build compiled at (the audit checks it)
     edits = nwn_edit.list_edits(analysis_dir) if plan.get("apply_edits", True) else {}
 
     delete_nodes = set()
@@ -1362,7 +1406,15 @@ def main(argv=None):
     ap.add_argument("--name", help="name of the clean module (default: <module>_clean; never the original's name)")
     ap.add_argument("--no-audit", action="store_true", help="skip the deterministic audit at the end (run nwn_audit.py "
                     "yourself before using the build)")
+    ap.add_argument("--max-include-depth", help="the compiler's #include nesting limit for this build's compiles and "
+                                                 "checks (default 16; the dashboard uses Settings > Compiler include "
+                                                 "depth)")
     a = ap.parse_args(argv)
+    import nwn_compile
+    bad = nwn_compile.set_depth_from_arg(a.max_include_depth)
+    if bad:
+        print(bad)
+        return 2
     if not os.path.isfile(os.path.join(a.analysis, "report.json")):
         print(f"No analysis found in {a.analysis} (it has no report.json) - give the analysis folder, e.g. "
               "nwn_workspace/<module>, after analysing the module")

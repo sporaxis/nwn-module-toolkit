@@ -240,7 +240,8 @@ DB_USES = StampCache(lambda name: _mtime_in(name, "index.sqlite"))
 BASEGAME = StampCache(lambda root: None, per_analysis=False)
 
 SETTINGS_FILE = os.path.join(WORKSPACE, "settings.json")
-DEFAULT_SETTINGS = dict(compiler="", nwn_root="", nwn_user="", log_paths=[], last_folder="", external_tools=[])
+DEFAULT_SETTINGS = dict(compiler="", nwn_root="", nwn_user="", log_paths=[], last_folder="", external_tools=[],
+                        compiler_include_depth="")    # "" = the compiler's default (16); see nwn_compile.depth_args
 
 
 def clean_tools(tools):
@@ -337,7 +338,11 @@ def _typed_settings(raw):
     out = dict(DEFAULT_SETTINGS)
     for k, default in DEFAULT_SETTINGS.items():
         v = (raw or {}).get(k, default)
-        if isinstance(default, str):
+        if k == "compiler_include_depth":
+            # only a plain number 1-200 is kept (a "²" once saved stopped the dashboard from starting - a review)
+            d = nwn_compile.parse_depth(v if isinstance(v, (str, int)) else "")
+            out[k] = str(d) if d else ""
+        elif isinstance(default, str):
             out[k] = v.strip() if isinstance(v, str) else default
         elif k == "external_tools":
             out[k] = clean_tools(v) if isinstance(v, list) else []
@@ -415,6 +420,17 @@ def settings_warnings(s):
     return out
 
 
+def apply_compiler_settings(s):
+    """Hand Settings > Compiler include depth to nwn_compile (env NWN_MAX_INCLUDE_DEPTH, read by depth_args) for
+    every compile this dashboard starts: Validate, edits, builds and their audits. Blank or not a number 1-200 clears
+    it (the compiler's default, 16). Called at start and after each save. Never raises."""
+    d = nwn_compile.parse_depth(s.get("compiler_include_depth"))
+    if d:
+        os.environ[nwn_compile.DEPTH_ENV] = str(d)
+    else:
+        os.environ.pop(nwn_compile.DEPTH_ENV, None)
+
+
 def save_settings(s):
     """Write s (a settings dict, already typed by _typed_settings) to settings.json in the workspace."""
     os.makedirs(WORKSPACE, exist_ok=True)
@@ -454,7 +470,7 @@ ARCHIVING = set()            # analyses being zipped/unzipped: nothing may open 
 INCOMPLETE = ".incomplete"   # marker: an analysis was started here and has not finished (nwn_analyse.py owns it)
 # Files an analysis run generates - Clear/Delete remove these. Everything else is kept unless you tick it.
 DATA_FILES = ("index.sqlite", "index.sqlite-journal", "index.sqlite-wal", "index.sqlite-shm", "index.state",
-              "index.state.tmp", "index.done", "report.json", "library_lacking.json", "catalog.json", "compile.json", "palette.json",
+              "index.state.tmp", "index.done", "report.json", "report.json.tmp", "library_lacking.json", "catalog.json", "compile.json", "palette.json",
               "palette.json.tmp", INCOMPLETE,
               nwn_progress.RUN_LOCK, "analysis_archive.zip", "analysis_archive.zip.tmp", "archive.json")
 DATA_DIRS = ("json", "conversations", "reports", ".unpack_tmp", "maps", "maps.tmp", "maps.old", nwn_index.TLK_INSIDE)
@@ -1290,6 +1306,9 @@ def _saved_map(d):
         if os.path.getmtime(p) >= os.path.getmtime(os.path.join(d, "index.sqlite")):
             data = _json_file(p, None)
             if isinstance(data, dict) and data.get("version") == nwn_minimap.MAP_VERSION:
+                # a hak or the module changed since the map was drawn (moved, put back, updated, damaged): draw again
+                if any(nwn_minimap.source_stamp(p_) != stamp for p_, stamp in data.get("source_stamps") or []):
+                    return None
                 return data
     except (OSError, ValueError):
         pass                             # missing or unreadable: to be drawn again
@@ -1946,24 +1965,36 @@ def impact_detail(name, node):
     return g.impact(node, detail=True, live=g.live(server_values, nwn_analysis.database_words(analysis_dir(name))))
 
 
+def like_pattern(q):
+    """The SQL LIKE pattern (used with ESCAPE '\\') for search text q, read as the dashboard's search boxes read it
+    (searchFn in dashboard.html): plain text is found anywhere; with * (any characters) or ? (one character) the whole
+    value must match the pattern - "prc_*" = starts with "prc_". %, _ and the backslash in q are plain characters
+    (resrefs are full of "_"). Never raises."""
+    t = (q or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    if "*" in t or "?" in t:
+        return t.replace("*", "%").replace("?", "_")
+    return f"%{t}%"
+
+
 def find_objects(name, q, limit=60):
     """Placed objects / blueprints / scripts whose name, tag or template contains q (for big modules the browser
     no longer holds every instance).
 
     Returns dict(hits=[{node, label, breadcrumb}]), at most limit; fewer than 2 characters finds nothing (too many
-    hits). Read-only. q goes into SQL only as a bound parameter (?), never into the SQL text; % and _ in q act as
-    LIKE wildcards."""
+    hits). Read-only. q goes into SQL only as a bound parameter (?), never into the SQL text; * and ? in q are
+    wildcards (like_pattern)."""
     g, db = get_graph(name)
     q = (q or "").strip().lower()
-    if len(q) < 2:
+    if len(q.replace("*", "").replace("?", "")) < 2:
         return dict(hits=[])
-    like = f"%{q}%"
+    like = like_pattern(q)
     hits, seen = [], set()
     with LOCK:
-        rows = db.execute("SELECT node FROM objects WHERE lower(name) LIKE ? OR lower(tag) LIKE ? OR lower(template) LIKE ? "
-                          "LIMIT ?", (like, like, like, limit * 3)).fetchall()
-        rows += db.execute("SELECT node FROM nodes WHERE node NOT LIKE 'inst:%' AND (lower(label) LIKE ? OR lower(name) LIKE ?) "
-                           "LIMIT ?", (like, like, limit)).fetchall()
+        # ESCAPE '\\': like_pattern writes a literal %, _ or backslash of the search text with a backslash before it
+        rows = db.execute("SELECT node FROM objects WHERE lower(name) LIKE ? ESCAPE '\\' OR lower(tag) LIKE ? ESCAPE '\\' "
+                          "OR lower(template) LIKE ? ESCAPE '\\' LIMIT ?", (like, like, like, limit * 3)).fetchall()
+        rows += db.execute("SELECT node FROM nodes WHERE node NOT LIKE 'inst:%' AND (lower(label) LIKE ? ESCAPE '\\' "
+                           "OR lower(name) LIKE ? ESCAPE '\\') LIMIT ?", (like, like, limit)).fetchall()
     for (nd,) in rows:
         if nd in seen or nd not in g.nodes:
             continue
@@ -1978,14 +2009,16 @@ def find_files(name, q, limit=200):
     """Files in the module or any hak whose name contains q.
 
     Returns dict(files=[{relpath, kind, size, node, source}], more): module files first (source priority), at most
-    limit; more is True when there were more. Read-only; q is a bound SQL parameter."""
+    limit; more is True when there were more. Read-only; q is a bound SQL parameter (* and ? are wildcards:
+    like_pattern)."""
     g, db = get_graph(name)
     q = (q or "").strip().lower()
-    if len(q) < 2:
+    if len(q.replace("*", "").replace("?", "")) < 2:
         return dict(files=[], more=False)
     with LOCK:
         rows = db.execute("SELECT f.relpath, f.kind, f.size, f.node, s.kind, s.path FROM files f JOIN sources s ON s.id=f.source_id "
-                          "WHERE lower(f.relpath) LIKE ? ORDER BY s.priority, f.relpath LIMIT ?", (f"%{q}%", limit + 1)).fetchall()
+                          "WHERE lower(f.relpath) LIKE ? ESCAPE '\\' ORDER BY s.priority, f.relpath LIMIT ?",
+                          (like_pattern(q), limit + 1)).fetchall()
     files = [dict(relpath=r[0], kind=r[1], size=r[2], node=r[3],
                   source=r[4] if r[4] == "module" else os.path.basename(r[5])) for r in rows[:limit]]
     return dict(files=files, more=len(rows) > limit)
@@ -2472,11 +2505,25 @@ def api_reanalyse(b):
     return dict(job=run_job("analyse", job_analyse(module, haks, tlk, a), key=a), module=module)
 
 
+def _module_file_now(d):
+    """Which module file the analysis in folder d read and whether it has been saved again since
+    (nwn_index.module_changed), or None (a module folder, an older analysis, an unreadable report). Reads the
+    report and the file's size and time only."""
+    try:
+        with open(os.path.join(d, "report.json"), encoding="utf-8") as fh:
+            stamp = json.load(fh).get("module_file")
+        return nwn_index.module_changed(stamp)
+    except Exception:  # noqa - whatever the report holds, the Overview must still open
+        return None
+
+
 def api_analysis_version(q):
     """Which toolkit made an analysis and saved its work: the report's stamp is in the report; this adds the
-    newer-work check (nwn_update.newer_work: a sentence, or None) and the work stamp itself."""
+    newer-work check (nwn_update.newer_work: a sentence, or None), the work stamp itself, and module_file: the file
+    the analysis read and whether it changed since (_module_file_now)."""
     d = analysis_dir(q.get("a"))
-    return dict(newer_work=nwn_update.newer_work(d), work=nwn_update.read_work(d), this_version=VERSION)
+    return dict(newer_work=nwn_update.newer_work(d), work=nwn_update.read_work(d), this_version=VERSION,
+                module_file=_module_file_now(d))
 
 
 def api_detect_nwn_root(q):
@@ -3085,7 +3132,14 @@ def api_settings(b):
     dropped = [t for t in s["external_tools"] if isinstance(t, dict) and not clean_tools([t])]
     s = _typed_settings(s)
     save_settings(s)
+    apply_compiler_settings(s)
     warnings = settings_warnings(s)
+    if b.get("compiler_include_depth") and not s.get("compiler_include_depth"):
+        warnings.append(f"compiler include depth '{b.get('compiler_include_depth')}' is not a number from 1 to 200 - "
+                        "it was not saved; the compiler's default (16) is used. Errors from an earlier Validate stay "
+                        "listed until you Validate again.")
+    elif "compiler_include_depth" in b:
+        warnings.append("Validate again (Scripts page) to see the compiler's results with this include depth.")
     if dropped:
         warnings.append(f"{len(dropped)} external tool(s) were not saved: each needs a name and the path of a program")
     return dict(s, warnings=warnings)
@@ -3434,6 +3488,7 @@ def main(argv=None):
               "folder somewhere you can write to (not Program Files or Applications), or set NWN_WORKSPACE to such "
               "a folder.")
         return 1
+    apply_compiler_settings(settings())                    # the saved include depth for every compile this runs
     if "onedrive" in WORKSPACE.lower():
         # a sync client copying a live sqlite file can lock it ("database is locked") or upload a half-written copy
         print(f"Note: the workspace {WORKSPACE} is inside a OneDrive folder. OneDrive syncing can lock or damage "
@@ -3494,6 +3549,18 @@ class _Server(ThreadingHTTPServer):
     already listening on (on Linux and macOS it only allows a quick restart), so a second dashboard would start
     silently on the same port; there the option is left off and the bind fails with "address in use"."""
     allow_reuse_address = os.name != "nt"
+
+    def handle_error(self, request, client_address):
+        """A browser that closes a connection early (a page reloaded or left, a progress poll cut off while an
+        analysis runs) makes the handler's read or write on that socket fail with ConnectionAbortedError (Windows:
+        WinError 10053), ConnectionResetError or BrokenPipeError. Nothing went wrong on our side and the page asks
+        again, so that is not printed (a tester saw the whole traceback in the console mid-analysis). Only the
+        handler's own socket work can reach here: a route's errors are answered as a 500 by Handler._answer, and jobs
+        record their own. Any other error is printed as before (socketserver's default)."""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
 
 
 if __name__ == "__main__":

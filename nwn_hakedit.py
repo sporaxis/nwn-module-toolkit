@@ -312,6 +312,46 @@ class Context:
 
 
 # ------------------------------------------------------------------ projects
+def in_game_install(path):
+    """True when path is inside the game's own data folder (<install>/data/hk, data/tlk ...): the haks the game ships
+    for its premium modules, which an analysis reads from there since 1.5.12. The hak editor never writes there - golden
+    rule 1 (never modify the game install), and a game update or a "verify files" may replace or remove files there.
+
+    A folder counts as the game's data folder when it is named data and holds a .key file (nwn_base.key, the game's
+    resource index; any capitals), or when it is named data, sits beside lang or bin, and the hak is in its hk folder.
+    Checked both where path points (a link followed) and where it is written (the link's own folder: a rebuild is
+    placed next to the link). Never raises."""
+    def game_data(d):
+        try:
+            if os.path.basename(d).lower() != "data":
+                return False
+            names = {x.lower() for x in os.listdir(d)}
+            if any(x.endswith(".key") for x in names):
+                return True
+            parent = {x.lower() for x in os.listdir(os.path.dirname(d))}
+            return "hk" in names and ("lang" in parent or "bin" in parent)
+        except OSError:
+            return False
+
+    for start in {os.path.dirname(os.path.abspath(path)), os.path.dirname(os.path.realpath(path))}:
+        try:
+            d = start
+            while True:
+                if game_data(d):
+                    return True
+                parent = os.path.dirname(d)
+                if parent == d:
+                    break
+                d = parent
+        except Exception:  # noqa
+            continue
+    return False
+
+
+GAME_INSTALL_REFUSED = ("this hak is one of the game's own (in the game's data folder) - the toolkit never writes "
+                        "there. Copy the rebuild from the project's builds folder into your own hak folder instead.")
+
+
 class HakEditor:
     """All hak projects under <workspace>/_haks/. One instance serves the whole dashboard.
 
@@ -1018,6 +1058,8 @@ class HakEditor:
         from this version of the source and this exact staged file list, and its file still has the verified hash.
         On success the project continues from the new hak (its next rebuild becomes _r2 ...)."""
         d, proj, state = self._load(pid)
+        if in_game_install(proj["source"]):
+            raise ValueError(GAME_INSTALL_REFUSED)
         if self.source_changed(proj):
             raise ValueError("the hak changed on disk since this project was opened - install refused. Open it again.")
         # build ids are timestamps (digits and "-"): anything else is stripped, so the id can't point outside builds/
@@ -1076,6 +1118,8 @@ class HakEditor:
 
     def _restore(self, pid, backup_id):
         d, proj, state = self._load(pid)
+        if in_game_install(proj["source"]):
+            raise ValueError(GAME_INSTALL_REFUSED)
         # same id clean-up as _install: only digits and "-" can reach the path
         bd = os.path.join(self.backup_root, pid, re.sub(r"[^0-9\-]", "", str(backup_id)))
         p = os.path.join(bd, "backup.json")

@@ -333,6 +333,7 @@ def check_module(db, module_path=None, nwscript_text="", nwn_root=None, live=Non
     erf = None if os.path.isdir(module_path) else n.Erf(module_path)
     entries = {e.filename.lower(): e for e in erf.entries} if erf else {}
     literal_cache = {}
+    game_incs = {}                                         # game include name -> the names it #includes
     issues = []
     try:
         for rel in ncs_files:
@@ -372,7 +373,9 @@ def check_module(db, module_path=None, nwscript_text="", nwn_root=None, live=Non
                     if x in includes:
                         todo.extend(includes[x])
                     elif x not in indexed:
-                        todo.extend(_includes_in(source_of(x)))
+                        if x not in game_incs:         # each game include's lines are read once, not per script
+                            game_incs[x] = _includes_in(source_of(x))
+                        todo.extend(game_incs[x])
             texts = {x: source_of(x) for x in closure}
             if any(t is None for t in texts.values()):
                 stats["not_compared"] += 1

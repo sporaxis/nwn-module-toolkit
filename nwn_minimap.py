@@ -272,7 +272,8 @@ def parse_set(text: str):
         line = line.strip()
         if line.startswith("[") and line.endswith("]"):
             sec = line[1:-1].strip().lower()
-            cur = int(sec[4:]) if sec.startswith("tile") and sec[4:].isdigit() else None
+            # isascii: "²" is a digit to isdigit() but not to int() - one odd section must not stop every map check
+            cur = int(sec[4:]) if sec.startswith("tile") and sec[4:].isascii() and sec[4:].isdigit() else None
             if cur is not None:
                 tiles[cur] = {}
             continue
@@ -757,7 +758,8 @@ def _counts(d):
 def hole_issues(areas, holes, set_source=None, hint=""):
     """Error findings (transitions() format) for tile_holes(): checks tile_unknown, tile_model_missing, tile_empty,
     one per area and kind. hint: added to tile_model_missing when a listed hak wasn't found or the base game wasn't
-    read - the model may be there, so that finding is then a note. Never raises; reads nothing."""
+    read - the model may be there, so that finding is then a note (area_checks also makes notes of findings about a
+    copy that had to be passed over). Never raises; reads nothing."""
     out = []
     for r, h in sorted(holes.items()):
         a = areas.get(r, {})
@@ -826,7 +828,8 @@ def minimap_issues(areas, stats, set_source=None):
 # ============================================================================================ reading an analysis
 # Everything below works from an analysis folder (index.sqlite + meta) so the toolkit can check and draw any module.
 # Nothing here writes outside <analysis>/maps; the module, its haks and the game are only read.
-MAP_VERSION = 2               # bump when map.json changes shape, so older saved maps are rebuilt (2: holes)
+MAP_VERSION = 3               # bump when map.json changes shape, so older saved maps are rebuilt (2: holes, 3: areas
+                              # read from haks, moved haks passed over - maps drawn before were often grey)
 MAP_PX = 8                    # pixels per tile on the Map page (the owner's default, 2026-10-10)
 EXPORT_PX = 16                # pixels per tile in a PNG export
 AREA_KEEP = ("Name", "Tag", "Tileset", "Width", "Height", "Flags", "ChanceRain", "ChanceSnow", "ChanceLightning",
@@ -852,7 +855,8 @@ def parse_set_general(text: str):
 
 
 def load_world(db):
-    """(areas, objects, module) from an analysis index (sqlite3 connection), module files only.
+    """(areas, objects, module) from an analysis index (sqlite3 connection): each area's .are and .git as players get
+    them (a hak's copy or the module's, players_copy).
 
     areas: {resref: dict(resref, the AREA_KEEP values as text, tiles=[[Tile_ID, Tile_Orientation, Tile_Height]...]
     in .are order, vars=[[name, value], ...] from the area's .git VarTable)}.
@@ -863,8 +867,32 @@ def load_world(db):
     if not row:
         return {}, [], {}
     mod = row[0]
-    are = {fid: rr.lower() for fid, rr in db.execute("SELECT id, resref FROM files WHERE ext='are' AND source_id=?", (mod,))}
-    git = {fid: rr.lower() for fid, rr in db.execute("SELECT id, resref FROM files WHERE ext='git' AND source_id=?", (mod,))}
+    import nwnlib
+
+    def players_copy(ext):
+        """{file id: resref} of each area's .are/.git as players get it: the first-listed hak's copy, else the
+        module's (nwnlib.source_rank) - never an override folder's. Big worlds and the game's premium modules keep
+        their areas in a hak (Kingmaker: 42 areas' .are in km_resources.hak), and a module-only read drew an empty
+        map for them (a tester: "map drawing is broken for long time")."""
+        best = {}
+        for fid, rr in db.execute("SELECT f.id, f.resref FROM files f JOIN sources s ON s.id=f.source_id WHERE f.ext=? "
+                                  f"AND s.kind IN ('hak','module') ORDER BY {nwnlib.source_rank_sql()} DESC, s.id DESC",
+                                  (ext,)):
+            rr = rr.lower()
+            if listed and rr not in listed:
+                unlisted.add(rr)
+                continue                              # the game never loads an area module.ifo doesn't list
+            best[rr] = fid                            # ascending rank last: the winner stays
+        return {fid: rr for rr, fid in best.items()}
+    # module.ifo's Mod_Area_list (the index's module_area edges): only these areas exist in the game. A hak often
+    # carries areas of other modules too (a shared tileset/area hak); counting them would draw areas nobody can reach,
+    # report their transitions, and let a listed area's door "find" a waypoint that only an unlisted area has. When the
+    # list can't be read (no module.ifo indexed), every area file counts, as before.
+    listed = {d.split(":", 1)[1] for (d,) in db.execute(
+        "SELECT dst FROM edges WHERE src='module' AND kind='module_area' AND via='Mod_Area_list'")}
+    unlisted = set()                                  # area files left out for that reason (said on the Map page)
+    are = players_copy("are")
+    git = players_copy("git")
     areas = {rr: dict(resref=rr, tiles={}, vars=[]) for rr in are.values()}
     q = ",".join("?" * len(AREA_KEEP + ("Tile_ID", "Tile_Orientation", "Tile_Height")))
     for chunk in _chunks(list(are), 400):
@@ -927,7 +955,7 @@ def load_world(db):
                 areas[rr]["vars"].append([v.get("Name"), v.get("Value")])
     ifo = db.execute("SELECT id FROM files WHERE ext='ifo' AND source_id=? LIMIT 1", (mod,)).fetchone()
     entry = db.execute("SELECT value FROM fields WHERE file_id=? AND path='Mod_Entry_Area'", (ifo[0],)).fetchone() if ifo else None
-    return areas, objects, dict(entry_area=(entry[0] or "").lower() if entry else "")
+    return areas, objects, dict(entry_area=(entry[0] or "").lower() if entry else "", unlisted=sorted(unlisted))
 
 
 def _chunks(seq, n):
@@ -951,6 +979,16 @@ def _float(v):
         return 0.0
 
 
+def source_stamp(path):
+    """[size, mtime] of a hak or module path (a folder: [0, its mtime]), or None when it isn't there - to tell later
+    whether it changed. Never raises."""
+    try:
+        st = os.stat(path)
+        return [0 if os.path.isdir(path) else st.st_size, int(st.st_mtime)]
+    except OSError:
+        return None
+
+
 class Resources:
     """Finds and reads the copy of a resource the game uses, for an analysis: haks in module.ifo order, then the
     module, then the base game (nwnlib.source_rank). The builder's own override folder is left out on purpose: players
@@ -968,6 +1006,15 @@ class Resources:
         self.base_names = {r[0] for r in db.execute("SELECT name FROM base_resources")}
         self._erf, self._base = {}, None
         self.unreadable = set()          # tilesets whose .set exists but could not be read (load_tilesets)
+        # Sources that no longer match the analysis. Their copies are passed over, so the next copy - another hak,
+        # the module or the base game - is used, as it would be if the analysis were run again (a tester's "map
+        # broken": one moved hak turned every area of a base-game tileset grey). Three kinds, told apart because the
+        # remedy differs:
+        self.gone = set()        # source ids whose hak / module folder is no longer at its path (moved or renamed)
+        self.broken = set()      # ... that are there but can't be opened (damaged, or another kind of file)
+        self.changed = set()     # ... that are there but lack a file the index recorded in them (updated since)
+        self.passed_over = set() # resrefs (lower case) whose indexed copy in such a source was passed over
+        self.game_gone = False   # the game folder the analysis read can't be read now (moved, or another machine)
 
     @property
     def base_known(self):
@@ -985,38 +1032,131 @@ class Resources:
                 return "base game", e
         return None
 
-    def _winner(self, resref, exts):
-        """(source id, relpath, ext) of the winning indexed copy (no override), or None."""
+    def _names(self, sids):
+        """Sorted file names of sources sids. Splits on both separators: an index made on Windows keeps its Windows
+        paths when read elsewhere."""
+        return sorted({re.split(r"[\\/]", self.sources[sid][0].rstrip("\\/"))[-1] for sid in sids if sid in self.sources})
+
+    @property
+    def gone_names(self):
+        """Sorted file names of the haks / module folders no longer at their path (see self.gone)."""
+        return self._names(self.gone)
+
+    @property
+    def broken_names(self):
+        """Sorted file names of the haks that are there but can't be opened (see self.broken)."""
+        return self._names(self.broken)
+
+    @property
+    def changed_names(self):
+        """Sorted file names of the haks / folders that lack a file the analysis recorded (see self.changed)."""
+        return self._names(self.changed - self.gone - self.broken)
+
+    def stale_text(self):
+        """One sentence (with a leading space) naming the sources whose copies were passed over and what to do, or ""
+        when every source matched the analysis. Added to findings about resources such a source held."""
+        def few(xs):
+            return f"{', '.join(xs[:4])}{'...' if len(xs) > 4 else ''}"
+        parts = []
+        if self.gone_names:
+            parts.append(f"{len(self.gone_names)} hak(s) or folder(s) the analysis read are no longer where they were "
+                         f"({few(self.gone_names)}) - moved or renamed since: put them back or analyse again")
+        if self.broken_names:
+            parts.append(f"{len(self.broken_names)} can't be opened now ({few(self.broken_names)}) - damaged or "
+                         "replaced by another kind of file: restore a good copy")
+        if self.changed_names:
+            parts.append(f"{len(self.changed_names)} changed since the analysis ({few(self.changed_names)}) - files it "
+                         "recorded in them are gone: analyse again")
+        if self.game_gone:
+            parts.append(f"the game folder the analysis read can't be read now ({self.nwn_root or 'not set'}) - "
+                         "set it in Settings, or put it back")
+        if not parts:
+            return ""
+        return " Another copy was read because " + "; ".join(parts) + "."
+
+    def _open(self, sid):
+        """("dir", path) for a folder source, the opened Erf (cached) for an archive, or None when the source is gone
+        (self.gone) or won't open (self.broken). Never raises."""
+        if sid in self.gone or sid in self.broken:
+            return None
+        path = (self.sources.get(sid) or ("", ""))[0]
+        if not path or not os.path.exists(path):
+            self.gone.add(sid)
+            return None
+        if os.path.isdir(path):
+            return ("dir", path)
+        e = self._erf.get(sid)
+        if e is None:
+            try:
+                e = self.n.Erf(path)
+                e.by_name = {x.filename: x for x in e.entries}
+            except Exception:  # noqa - not an archive any more (damaged, cut off, or a folder/file swapped in)
+                self.broken.add(sid)
+                return None
+            self._erf[sid] = e
+        return e
+
+    def _has(self, sid, rel):
+        """True when source sid still holds relpath rel (no bytes read). A source that lacks it is recorded in
+        self.changed - the hak was updated or the file deleted since the analysis. Never raises."""
+        h = self._open(sid)
+        if h is None:
+            return False
+        try:
+            ok = os.path.isfile(os.path.join(h[1], rel)) if isinstance(h, tuple) else rel in h.by_name
+        except Exception:  # noqa
+            ok = False
+        if not ok:
+            self.changed.add(sid)
+        return ok
+
+    def _candidates(self, resref, exts):
+        """Every indexed copy (no override) as (source id, relpath, ext), the one the game uses first."""
         q = ",".join("?" * len(exts))
         order = " ".join(f"WHEN '{e}' THEN {i}" for i, e in enumerate(exts))
-        row = self.db.execute(
+        return self.db.execute(
             f"SELECT f.source_id, f.relpath, f.ext FROM files f JOIN sources s ON s.id = f.source_id "
             f"WHERE f.resref = ? AND f.ext IN ({q}) AND s.kind != 'override' "
-            f"ORDER BY {self.n.source_rank_sql()}, CASE f.ext {order} END LIMIT 1", (resref, *exts)).fetchone()
-        return row
+            f"ORDER BY {self.n.source_rank_sql()}, CASE f.ext {order} END", (resref, *exts)).fetchall()
+
+    def _winner(self, resref, exts):
+        """(source id, relpath, ext) of the first indexed copy (no override) its source still holds, or None. Copies
+        passed over on the way are noted in self.passed_over."""
+        for row in self._candidates(resref, exts):
+            if self._has(row[0], row[1]):
+                return row
+            self.passed_over.add(resref.lower())
+        return None
 
     def read(self, resref, exts):
         """(bytes, ext) of the copy the game uses, or (None, None) when it can't be found or read. Never raises."""
         try:
-            hit = self._winner(resref, exts)
-            if hit:
-                sid, rel, ext = hit
-                path, _kind = self.sources[sid]
-                if os.path.isdir(path):
-                    return self.n.read_file_inside(path, rel), ext
-                e = self._erf.get(sid)
-                if e is None:
-                    e = self._erf[sid] = self.n.Erf(path)
-                    e.by_name = {x.filename: x for x in e.entries}
-                ent = e.by_name.get(rel)
-                return (e.read(ent), ext) if ent else (None, None)
-            if self.nwn_root and any(f"{resref}.{x}" in self.base_names for x in exts):
-                if self._base is None:
-                    self._base = self.n.BaseGame(self.nwn_root)
-                for x in exts:
-                    b = self._base.get(f"{resref}.{x}")
-                    if b:
-                        return b, x
+            # the copies in load order; one its source no longer holds (gone, won't open, updated) is passed over for
+            # the next, as where() does - and so is one whose bytes can't be read (a damaged entry)
+            for sid, rel, ext in self._candidates(resref, exts):
+                if self._has(sid, rel):
+                    h = self._open(sid)
+                    try:
+                        return (self.n.read_file_inside(h[1], rel) if isinstance(h, tuple)
+                                else h.read(h.by_name[rel])), ext
+                    except Exception:  # noqa - this copy can't be read now: the next copy wins
+                        self.changed.add(sid)
+                self.passed_over.add(resref.lower())
+            if any(f"{resref}.{x}" in self.base_names for x in exts):
+                # the game has it (the analysis read the game's file list); the game folder may have moved since
+                if self._base is None and not self.game_gone:
+                    try:
+                        if not self.nwn_root or not os.path.isdir(self.nwn_root):
+                            raise OSError("game folder not found")
+                        self._base = self.n.BaseGame(self.nwn_root)
+                    except Exception:  # noqa - can't read the game now: its copies are passed over, said once
+                        self.game_gone = True
+                if self._base is not None:
+                    for x in exts:
+                        b = self._base.get(f"{resref}.{x}")
+                        if b:
+                            return b, x
+                self.passed_over.add(resref.lower())
         except Exception:  # noqa - a damaged archive or entry: treated as not found
             pass
         return None, None
@@ -1040,12 +1180,16 @@ def load_tilesets(areas, res):
         data, _ext = res.read(ts, ("set",))
         if data is None:
             out[ts] = None
-            if res.where(ts, ("set",)) is not None:
-                res.unreadable.add(ts)
+            if res.where(ts, ("set",)) is not None and ts not in res.passed_over:
+                res.unreadable.add(ts)          # there, but no copy could be read: damaged (not merely moved)
             continue
         text = data.decode("latin-1", "replace")
         w = res.where(ts, ("set",))
-        out[ts] = dict(tiles=parse_set(text), general=parse_set_general(text), where=w[0] if w else "?")
+        try:
+            out[ts] = dict(tiles=parse_set(text), general=parse_set_general(text), where=w[0] if w else "?")
+        except Exception:  # noqa - a .set this reader can't make sense of: that tileset only, called damaged
+            out[ts] = None
+            res.unreadable.add(ts)
     return out
 
 
@@ -1098,7 +1242,10 @@ def area_checks(areas, tilesets, mm, res, haks_missing=(), holes=None):
     mm: missing_minimaps() result (names only). holes: tile_holes() result (worked out here when None). res: the
     Resources used (base_known, unreadable). haks_missing: hak
     names module.ifo lists that were not found. While the base game wasn't read or a listed hak is missing, a missing
-    file may simply be there: such findings are notes that say so (the same rule as the other "missing" checks)."""
+    file may simply be there: such findings are notes that say so (the same rule as the other "missing" checks).
+    A finding about a tileset, image or model whose recorded copy had to be passed over (res.passed_over: its hak was
+    moved, damaged or updated since the analysis) is a note too, with res.stale_text() - only those: a moved hak can't
+    excuse a file the index never saw in it."""
     hint = ""
     if haks_missing:
         hint += (f" {len(haks_missing)} hak(s) the module lists were not found ({', '.join(list(haks_missing)[:4])}"
@@ -1113,7 +1260,8 @@ def area_checks(areas, tilesets, mm, res, haks_missing=(), holes=None):
             f["severity"] = "info"
             f["detail"] += hint
         out.append(f)
-    out += hole_issues(areas, tile_holes(areas, tilesets, res) if holes is None else holes, src, hint)
+    holes = tile_holes(areas, tilesets, res) if holes is None else holes
+    out += hole_issues(areas, holes, src, hint)
     for r, a in sorted(areas.items()):
         ts = (a.get("Tileset") or "").lower()
         if not ts or tilesets.get(ts) is not None:
@@ -1128,6 +1276,22 @@ def area_checks(areas, tilesets, mm, res, haks_missing=(), holes=None):
                                    "can't load." + hint,
                             fix=f"Add the hak that provides {ts}.set to the module (Module Properties > Custom Content), "
                                 "or change the area's tileset."))
+    passed = getattr(res, "passed_over", set())
+    stale = res.stale_text() if passed else ""
+    if stale:
+        for f in out:
+            ts = (areas.get(f["area"], {}).get("Tileset") or "").lower()
+            if f["check"] in ("tileset_missing", "tile_unknown"):
+                names = {ts}                                    # the .set read was another copy, or none
+            elif f["check"] == "minimap_missing":
+                names = {ts, *(mm.get(f["area"]) or {}).get("missing", {})}
+            elif f["check"] == "tile_model_missing":
+                names = {ts, *(holes.get(f["area"]) or {}).get("no_model", {})}
+            else:
+                continue
+            if names & passed:
+                f["severity"] = "info"
+                f["detail"] += stale
     return out
 
 
@@ -1321,9 +1485,19 @@ def build_maps(analysis, progress=None):
                        missing_tiles=sum(sum(s_["missing"].values()) for s_ in mm.values()),
                        no_set=sum(s["no_set"] for s in stats.values()), base_game=res.base_known,
                        holes=sum(s["holes"] for s in stats.values()),
-                       tilesets_missing=sorted(k for k, v in tilesets.items() if v is None))
+                       tilesets_missing=sorted(k for k, v in tilesets.items() if v is None),
+                       sources_gone=res.gone_names, sources_damaged=res.broken_names,
+                       sources_changed=res.changed_names, game_gone=res.game_gone,
+                       unlisted_areas=module.get("unlisted", [])[:200])
         data = dict(version=MAP_VERSION, px=MAP_PX, summary=summary, regions=R, areas=A, links=L, checks=C,
-                    entry=module.get("entry_area", ""))
+                    entry=module.get("entry_area", ""),
+                    # every hak and module the map read from, as it was: the dashboard draws again once one of them
+                    # changes (a moved hak put back, a hak updated or damaged since), instead of showing a map of
+                    # files that are no longer there until the next analysis
+                    source_stamps=[[path, source_stamp(path)] for sid, (path, kind) in sorted(res.sources.items())
+                                   if kind in ("hak", "module")]
+                                  + ([[os.path.join(res.nwn_root, "data"), source_stamp(os.path.join(res.nwn_root, "data"))]]
+                                     if res.nwn_root else []))
         say(99, "Saving the maps…")
         with open(os.path.join(tmp, "map.json"), "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))

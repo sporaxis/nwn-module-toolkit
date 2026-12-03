@@ -71,6 +71,13 @@ input[type=text].wide{width:100%}
 textarea{width:100%;min-height:60px}
 .filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center}
 .filters input[type=search]{min-width:240px}
+.sx{position:relative;display:inline-flex;align-items:center;max-width:100%}
+.sx.grow{display:flex}.sx.grow>input,.sx.sxwide>input{flex:1;width:100%}.sx.sxwide{display:flex;width:100%}
+.sx>input[type=search]{padding-right:28px}
+.sx>.sxc{position:absolute;right:4px;border:0;background:transparent;color:var(--ink-3);cursor:pointer;font-size:13px;line-height:1;padding:3px 5px;border-radius:4px}
+.sx>.sxc:hover,.sx>.sxc:focus-visible{color:var(--ink);background:var(--line)}
+.sx>input:placeholder-shown+.sxc{visibility:hidden}
+input[type=search]::-webkit-search-cancel-button{-webkit-appearance:none;display:none}
 table.dt{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
 table.dt th{text-align:left;font-weight:600;font-size:12px;color:var(--ink-2);background:var(--surface-2);padding:7px 10px;border-bottom:1px solid var(--line);cursor:pointer;user-select:none;white-space:nowrap}
 table.dt td{padding:6px 10px;border-bottom:1px solid var(--line);vertical-align:top}
@@ -162,6 +169,7 @@ textarea.code{width:100%;min-height:320px;font:12.5px/1.5 ui-monospace,Consolas,
   .grid2{grid-template-columns:1fr} #main{padding:16px}
   .bars .bar{grid-template-columns:110px 1fr 40px}
   .filters input[type=search]{min-width:0;width:100%}
+  .filters .sx{display:flex;width:100%}.filters .sx>input{flex:1}
 }
 /* Map page: a scrollable stage with the map picture and clickable area outlines, beside the chosen area's card */
 .mapgrid{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-start}
@@ -478,8 +486,68 @@ function filterBar(host, defs, onChange){
 // that are false are skipped. Labels are plain text (escaped here).
 const tabs = (attr, cur, list) => `<div class="tabs" role="tablist">${list.filter(Boolean).map(([k, l]) =>
   `<button class="tab" role="tab" aria-selected="${k === cur}" data-${attr}="${esc(k)}">${esc(l)}</button>`).join("")}</div>`;
-// has(q, ...values): true when the (already lower-cased) search text q is empty or found in any of the values.
-const has = (q, ...vals) => !q || vals.some(v => String(v ?? "").toLowerCase().includes(q));
+// searchFn(q): the test every search box uses, for the (already lower-cased) text q. Plain text is found anywhere in a
+// value; with * (any run of characters) or ? (one character) q is a pattern the whole value must match, as in file
+// names: prc_* starts with prc_, *aura? ends with "aura" and one more character, *spell*hook* has both in that order (a
+// tester's request). The server's searches (/api/find, /api/files) read q the same way (nwn_dashboard.like_pattern).
+let _sq = null, _sf = null;
+// globMatch(p, v): does the whole value v match pattern p (arrays of characters - code points, so ? is one emoji
+// too)? * = any run, ? = one character. One star remembered, as in fnmatch: at most length(p) x length(v) steps,
+// where a regex of chained .* froze the page on long texts (*a*a*a*a*z over 300 characters: minutes - an adversarial
+// pass). The pattern's * is tested first, so a * in the text (an emote: "*he sighs") is plain text.
+function globMatch(p, v){
+  let i = 0, j = 0, star = -1, mark = 0;
+  while (j < v.length){
+    if (i < p.length && p[i] === "*"){ star = i++; mark = j; }
+    else if (i < p.length && (p[i] === "?" || p[i] === v[j])){ i++; j++; }
+    else if (star >= 0){ i = star + 1; j = ++mark; }
+    else return false;
+  }
+  while (i < p.length && p[i] === "*") i++;
+  return i === p.length;
+}
+function searchFn(q){
+  if (q === _sq) return _sf;
+  _sq = q;
+  if (!/[*?]/.test(q)) _sf = v => v.includes(q);
+  else {
+    // the pattern, or the text as typed: "where is he?" still finds a sentence holding it word for word
+    const pat = Array.from(q);
+    _sf = v => globMatch(pat, Array.from(v)) || v.includes(q);
+  }
+  return _sf;
+}
+// has(q, ...values): true when the (already lower-cased) search text q is empty or matches any of the values.
+// the side panel's note on where an event script lives (nwn_analysis._script_found): nothing for the module or a hak,
+// "base game" for the game's own scripts (x2_def_*, nw_c2_*...), "not found" when no copy is known
+const scriptWhere = f => f === "base" ? ` <span class="chip" title="The game's own script, in its data files">base game</span>`
+  : f ? "" : ` <span class="chip">not found</span>`;
+const has = (q, ...vals) => { if (!q) return true; const f = searchFn(q); return vals.some(v => f(String(v ?? "").toLowerCase())); };
+// Every search box gets a ✕ that clears it (and tells the page, as typing would) and a tooltip on the wildcards; the
+// browser's own clear button is hidden (it isn't drawn in every browser or theme). Boxes are found as pages draw them.
+const SEARCH_TIP = "Plain text is found anywhere. Wildcards: * any characters, ? one character - the whole name must match (prc_* = starts with prc_, *aura = ends with aura).";
+function addSearchClear(inp){
+  if (inp.dataset.sx || !inp.parentNode) return;
+  inp.dataset.sx = "1";
+  const had = document.activeElement === inp, a = inp.selectionStart, b = inp.selectionEnd;
+  const w = document.createElement("span"); w.className = "sx";
+  if (inp.classList.contains("grow")) w.classList.add("grow");
+  if (inp.classList.contains("wide")) w.classList.add("sxwide");
+  if (inp.style.flex) w.style.flex = inp.style.flex;
+  if (!inp.title) inp.title = SEARCH_TIP;
+  if (!inp.placeholder) inp.placeholder = " ";      // :placeholder-shown hides the ✕ while the box is empty
+  inp.parentNode.insertBefore(w, inp); w.appendChild(inp);
+  const x = document.createElement("button");
+  x.type = "button"; x.className = "sxc"; x.textContent = "✕"; x.title = "Clear the search"; x.setAttribute("aria-label", "Clear the search");
+  x.onclick = () => { inp.value = ""; inp.dispatchEvent(new Event("input", {bubbles: true})); inp.focus(); };
+  w.appendChild(x);
+  if (had){ inp.focus(); try { inp.setSelectionRange(a, b); } catch(e){} }   // moving a box would lose the caret
+}
+new MutationObserver(ms => { for (const mu of ms) for (const n of mu.addedNodes){
+  if (n.nodeType !== 1) continue;
+  if (n.matches("input[type=search]")) addSearchClear(n);
+  else n.querySelectorAll("input[type=search]").forEach(addSearchClear);
+} }).observe(document.documentElement, {childList: true, subtree: true});
 
 // ---------------------------------------------------------------- navigation
 // Left navigation: [group, [[view key, label], ...]]; each view key is a VIEWS.<key> page.
@@ -652,6 +720,7 @@ VIEWS.home = async (m) => {
     <div class="grid2"><label class="small">Script compiler (the nwn_script_comp program, or the unzipped neverwinter.nim folder)<input type="text" class="wide" id="s_compiler" value="${esc(st.settings.compiler)}"></label>
     <label class="small">NWN install folder (the one with the data and lang folders)<span class="row" style="flex-wrap:nowrap"><input type="text" class="wide grow" id="s_root" value="${esc(st.settings.nwn_root)}" placeholder="${st.default_nwn_root ? `found ${esc(st.default_nwn_root)} - press Detect to use it` : "e.g. C:\\Program Files (x86)\\Steam\\steamapps\\common\\Neverwinter Nights or ~/Library/Application Support/Steam/steamapps/common/Neverwinter Nights"}"><button class="btn" id="s_detect" type="button" title="Look in the usual Steam, GOG and Beamdog places">Detect</button></span></label>
     <label class="small">NWN user folder (Documents/Neverwinter Nights)<input type="text" class="wide" id="s_user" value="${esc(st.settings.nwn_user)}" placeholder="e.g. C:\\Users\\you\\Documents\\Neverwinter Nights or ~/Documents/Neverwinter Nights"></label>
+    <label class="small">Compiler include depth - blank for the compiler's default (16, as the toolset). Set the number you compile with if your scripts need deeper #include chains (e.g. 32)<input type="text" class="wide" id="s_depth" value="${esc(st.settings.compiler_include_depth || "")}" placeholder="16"></label>
     <label class="small">Log folders (comma separated) - default ${esc(st.default_logs.join(", ")||"not detected")}<input type="text" class="wide" id="s_logs" value="${esc((st.settings.log_paths||[]).join(", "))}"></label></div>
     <details class="small" style="margin-top:8px"><summary><b>External tools</b> - add any program you already use (a hak or 2da editor, an image viewer, a text editor...), opened from the dashboard with the right file</summary>
       <p class="muted">The dashboard only starts programs listed here, with the file as its argument (no command shell). Leave the file types empty to offer the tool for every file.</p>
@@ -679,7 +748,7 @@ VIEWS.home = async (m) => {
   // is not an NWN install, a tool it could not keep) - shown next to "Saved."
   $("#saveS", m).onclick = async () => { const msg = $("#sMsg", m); msg.textContent = "Saving…";
     try { const saved = await post("/api/settings", {compiler: $("#s_compiler").value.trim(), nwn_root: $("#s_root").value.trim(),
-        nwn_user: $("#s_user").value.trim(), log_paths: $("#s_logs").value.split(",").map(s => s.trim()).filter(Boolean), external_tools: XT});
+        nwn_user: $("#s_user").value.trim(), compiler_include_depth: $("#s_depth").value.trim(), log_paths: $("#s_logs").value.split(",").map(s => s.trim()).filter(Boolean), external_tools: XT});
       const warns = saved.warnings || [];
       S.settings = saved; XT = (saved.external_tools || []).map(t => ({...t})); drawXT();
       msg.innerHTML = "Saved." + warns.map(w => `<div class="note warn small">${esc(w)}</div>`).join(""); }
@@ -1275,7 +1344,7 @@ async function hakProject(m){
     {key: "x", label: "", render: r => `${r.ext === "2da" ? `<button class="btn small" data-a="2da" data-n="${esc(r.name)}">Edit 2da</button>` : ""}<button class="btn small" data-a="rep" data-n="${esc(r.name)}">Replace…</button><button class="btn small" data-a="ren" data-n="${esc(r.name)}">Rename…</button>${r.change ? `<button class="btn small" data-a="undo" data-n="${esc(r.name)}">Undo</button>` : `<button class="btn small danger" data-a="rem" data-n="${esc(r.name)}">Remove</button>`}`}]});
   // rows that match the search, type and status filters (kept in S.hak.filt across redraws)
   const shown = () => { const f = S.hak.filt, q = f.q.toLowerCase();
-    return st.entries.filter(r => (!q || r.name.includes(q)) && (!f.kind || r.kind === f.kind) &&
+    return st.entries.filter(r => has(q, r.name) && (!f.kind || r.kind === f.kind) &&
       (!f.status || (f.status === "changed" && r.change) || (f.status === "used" && r.used === true) || (f.status === "unused" && r.used === false) || (f.status === "hidden" && r.hidden_by))); };
   const selN = () => $("#hkSelN", m).textContent = S.hak.sel.size ? `${fmtN(S.hak.sel.size)} selected` : "";
   const draw = () => { tbl.set(shown()); selN(); };
@@ -1411,7 +1480,7 @@ function twodaRender(){
     if (!nm) return; if (/\s/.test(nm) || t.columns.some(c => c.toLowerCase() === nm.toLowerCase())){ errorBox("That name has spaces or already exists."); return; }
     t.columns.push(nm); t.rows.forEach(r => r.push(null)); twodaChanged(true); };
   $("#tdRenum").onclick = () => { t.rows.forEach((r, i) => r[0] = String(i)); twodaChanged(true); };
-  $("#tdQ").oninput = e => { TD.q = e.target.value.toLowerCase(); TD.page = 0; twodaGrid(); };
+  $("#tdQ").oninput = e => { TD.q = e.target.value.trim().toLowerCase(); TD.page = 0; twodaGrid(); };
   $("#tdOnly").onchange = e => { TD.only = e.target.value; TD.page = 0; twodaGrid(); };
 }
 function twodaChecksDraw(){
@@ -1424,7 +1493,7 @@ function twodaRowsShown(){
   const t = TD.t, q = TD.q, issueRows = new Set(TD.checks.filter(c => c.row != null).map(c => c.row));
   const idx = [];
   t.rows.forEach((r, i) => {
-    if (q && !r.some(v => v != null && String(v).toLowerCase().includes(q))) return;
+    if (q && !has(q, ...r.filter(v => v != null))) return;
     const o = t.origin[i];
     if (TD.only === "issues" && !issueRows.has(i)) return;
     if (TD.only === "used" && !(o != null && TD.usage[String(o)])) return;
@@ -1645,7 +1714,14 @@ function versionNotice(r){
   const made = r.toolkit ? r.toolkit.version : "a version before 1.5.0";
   const miss = (S.reanalyse || []).filter(f => !(f.key in r));
   const newer = S.ver && S.ver.newer_work;
-  return `${newer ? `<div class="note warn small"><b>Saved by a newer version:</b> ${esc(newer)}.</div>` : ""}
+  // the module file this analysis read: saved again or gone since -> everything shown is about the older file
+  const mf = S.ver && S.ver.module_file;
+  const mfNote = !mf ? "" : mf.gone
+    ? `<div class="note warn small"><b>The module file this analysis read is not there:</b> ${esc(mf.path)} (moved or renamed, or this analysis came from another computer). Findings are about that file as it was saved ${esc(mf.read_saved)}.</div>`
+    : mf.changed
+      ? `<div class="note warn small"><b>The module was saved again after this analysis.</b> This analysis read ${esc(mf.path)} as saved ${esc(mf.read_saved)}; the file is now from ${esc(mf.now_saved)} (judged by its size and time). Files added since then show as "not found". <button class="btn small" id="reana2">Analyse again</button></div>`
+      : `<p class="small muted" style="margin-top:-6px">Module file read: ${esc(mf.path)} (saved ${esc(mf.read_saved)}).</p>`;
+  return `${mfNote}${newer ? `<div class="note warn small"><b>Saved by a newer version:</b> ${esc(newer)}.</div>` : ""}
     ${miss.length ? `<div class="note small"><b>This analysis was made by ${esc(made)}.</b> Analysing again adds: ${miss.map(f => esc(f.what)).join("; ")}. Your edits, accepted issues and waiting changes stay with it. <button class="btn small" id="reana">Analyse again</button></div>`
       : `<p class="small muted" style="margin-top:-6px">Analysed with ${esc(made)}.</p>`}`;
 }
@@ -1693,10 +1769,10 @@ VIEWS.overview = (m) => {
   <div class="card"><h3 style="margin-top:0">Highest-impact resources</h3><div id="topImp"></div></div>`;
   if (!STATIC) modSettings($("#modset", m));
   m.querySelectorAll(".tile.click").forEach(t => t.onclick = () => go(t.dataset.v));
-  const ra = $("#reana", m);
-  if (ra) ra.onclick = async () => { ra.disabled = true;
+  // both "Analyse again" buttons (newer checks: #reana; module saved since: #reana2) do the same thing
+  ["#reana", "#reana2"].map(q => $(q, m)).filter(Boolean).forEach(ra => ra.onclick = async () => { ra.disabled = true;
     try { const j = await post("/api/reanalyse", {a: S.cur}); go("home"); startJobWatch(j.job); }
-    catch(e){ ra.disabled = false; errorBox(e.message); } };
+    catch(e){ ra.disabled = false; errorBox(e.message); } });
   const top = Object.entries(r.impact).filter(([k, v]) => !k.startsWith("inst:") && (v.level === "Critical" || v.level === "High"))
     .map(([k, v]) => ({node: k, label: label(k), ...v})).sort((a, b) => LV.indexOf(a.level) - LV.indexOf(b.level) || b.counts.total - a.counts.total);
   new GroupedTable($("#topImp", m), {rows: top, pageSize: 15, onRow: x => openNode(x.node), empty: "No Critical or High impact resources.",
@@ -1781,10 +1857,12 @@ const issueKey = i => `${i.category}|${i.node}|${i.label}`;
 // the signature stops at "; used by ": accepting a missing script covers every object that names it, even ones added
 // later (nwn_sheets.issue_sig); a signature stored before that rule is cut the same way, so it still matches
 // both cut to 4000 characters, the length the server stores (nwn_sheets.SIG_MAX), after the numbers are masked
-const sigCore = s => maskLibs(String(s || "").split("; used by ")[0]).slice(0, 4000);
+// ... and without the ". Found elsewhere: ..." tail (where a builder may still have the file: nwn_sheets.without_elsewhere)
+const noElsewhere = s => String(s || "").replace(/\. Found elsewhere: [\s\S]*$/, "");
+const sigCore = s => maskLibs(noElsewhere(s).split("; used by ")[0]).slice(0, 4000);
 // a missing include's quoted library names are masked (nwn_sheets.mask_libs): which definer is named can change
 const maskLibs = t => t.startsWith("calls ") ? t.replace(/'[^']*'(?: or '[^']*')*/g, "'*'") : t;
-const issueSig = i => maskLibs(String(i.detail || "").split("; used by ")[0]).replace(/\d+/g, "#").slice(0, 4000);
+const issueSig = i => maskLibs(noElsewhere(i.detail).split("; used by ")[0]).replace(/\d+/g, "#").slice(0, 4000);
 // One key can hold several accepted issues (a script missing two includes has two missing_include issues): an entry
 // keeps them all in "sigs" ({signature: {note}}); entries saved before 1.5.7 have just "sig" (nwn_sheets.sigs_of).
 // (an object with no prototype, so a detail that happens to read "toString" is never "accepted")
@@ -1797,12 +1875,19 @@ function isAccepted(i){ return accNote(i) !== null; }
 // The signatures of the issues there are now, per key (report issues plus official-compiler errors), worked out once
 // per report / compile result.
 let curSigsMap = null, curSigsFor = null;
+// one compiler error as an Issues row (nwn_sheets.all_issues builds the same for the CSV). The compiler's own text is
+// the detail - unchanged, so a by-design tick keeps matching - and the nesting-limit error gets its fix here.
+const DEPTH_FIX = "The #include chain is deeper than the compiler's limit (16 by default, as in the toolset). Flatten it, or - if you compile with a higher --max-include-depth - set the same number in Settings > Compiler include depth and Validate again.";  // the same text as nwn_compile.DEPTH_FIX
+function compileIssue(sc, e){
+  return {severity: "error", category: "compile_error", node: "script:" + sc, label: sc, detail: e,
+          fix: /TOO MANY LEVELS/i.test(e) ? DEPTH_FIX : undefined};
+}
 function curSigs(){
   const src = [S.rep && S.rep.issues, S.compile];
   if (!curSigsFor || curSigsFor[0] !== src[0] || curSigsFor[1] !== src[1]){
     curSigsMap = new Map(); const add = x => { const k = issueKey(x); if (!curSigsMap.has(k)) curSigsMap.set(k, new Set()); curSigsMap.get(k).add(issueSig(x)); };
     ((S.rep && S.rep.issues) || []).forEach(add);
-    if (S.compile && S.compile.status === "ran") Object.entries(S.compile.results).forEach(([sc, errs]) => errs.forEach(e => add({category: "compile_error", node: "script:" + sc, label: sc, detail: e})));
+    if (S.compile && S.compile.status === "ran") Object.entries(S.compile.results).forEach(([sc, errs]) => errs.forEach(e => add(compileIssue(sc, e))));
     curSigsFor = src;
   }
   return curSigsMap;
@@ -1833,7 +1918,7 @@ VIEWS.issues = (m) => {
   const r = S.rep;
   let rows = r.issues.slice();
   if (S.compile && S.compile.status === "ran") for (const [sc, errs] of Object.entries(S.compile.results)) errs.forEach(e =>
-    rows.push({severity: "error", category: "compile_error", node: "script:"+sc, label: sc, detail: e}));
+    rows.push(compileIssue(sc, e)));
   const cats = [...new Set(rows.map(i => i.category))].sort();
   const nAcc = () => rows.filter(isAccepted).length;
   m.innerHTML = `<h1>Issues</h1><p class="sub">Problems found by validation${S.compile&&S.compile.status==="ran"?" and the official compiler":""}. Errors and warnings are shown; tick <b>show info notes</b> for the informational ones (base-game resources, things to know). Each issue says how to fix it. Click a row for the full picture. Some are by design: tick <b>By design</b> to accept one (with a note) and it is hidden and left out of the counts. It stays accepted after you re-analyse, and comes back if what it says changes.</p>
@@ -1854,7 +1939,7 @@ VIEWS.issues = (m) => {
     {key:"severity", label:"Severity", render: i => svBadge(i.severity), sort: i => ["error","warning","info"].indexOf(i.severity)},
     {key:"category", label:"Type", render: i => `<span class="small">${esc(i.category.replace(/_/g," "))}</span>`},
     {key:"label", label:"Where", render: i => nl(i.node, i.label)},
-    {key:"detail", label:"Detail", render: i => `<span class="small">${esc(i.detail)}</span>${(i.places||[]).length > 1 ? `<details class="small"><summary>All ${i.places.length} places</summary><ul>${i.places.map(p => `<li>${esc(p)}</li>`).join("")}</ul></details>` : ""}${i.fix ? `<div class="small fixhint"><b>How to fix:</b> ${esc(i.fix)}</div>` : ""}${acceptedChanged(i) ? `<br><span class="badge sv-warning"><i></i>changed since you accepted it</span> <span class="small muted">${esc((S.accepted[issueKey(i)]||{}).note||"")}</span>` : ""}`},
+    {key:"detail", label:"Detail", render: i => `<span class="small">${esc(i.detail)}</span>${(i.places||[]).length > 1 ? `<details class="small"><summary>All ${i.places.length} places</summary><ul>${i.places.map((p, k) => `<li>${i.place_nodes && i.place_nodes[k] ? nl(i.place_nodes[k], p) : esc(p)}</li>`).join("")}</ul></details>` : ""}${i.fix ? `<div class="small fixhint"><b>How to fix:</b> ${esc(i.fix)}</div>` : ""}${acceptedChanged(i) ? `<br><span class="badge sv-warning"><i></i>changed since you accepted it</span> <span class="small muted">${esc((S.accepted[issueKey(i)]||{}).note||"")}</span>` : ""}`},
     {key:"acc", label:"By design", sort: i => isAccepted(i) ? 1 : 0, render: i => STATIC ? (isAccepted(i) ? "yes" : "") :
       `<label class="small" title="Accept this issue as intended"><input type="checkbox" data-acc="${esc(issueKey(i))}" data-sig="${esc(issueSig(i))}" ${isAccepted(i)?"checked":""}> ${isAccepted(i) ? esc(accNote(i) || "accepted") : ""}</label>`}]});
   // info notes and accepted issues are hidden unless their tick box is on (or the info severity is picked)
@@ -2094,7 +2179,7 @@ VIEWS.hierarchy = (m) => {
   let seq = 0;
   $("#hq", m).oninput = async e => { const q = e.target.value.trim().toLowerCase(); if (q.length < 2){ $("#hres", m).innerHTML = ""; return; }
     let hits;
-    if (STATIC) hits = inst.filter(k => label(k).toLowerCase().includes(q)).slice(0, 50).map(k => ({node: k, label: label(k), breadcrumb: r.breadcrumbs[k]}));
+    if (STATIC) hits = inst.filter(k => has(q, label(k))).slice(0, 50).map(k => ({node: k, label: label(k), breadcrumb: r.breadcrumbs[k]}));
     else { const my = ++seq; let err = null;
       try { hits = (await api(`/api/find?a=${encodeURIComponent(S.cur)}&q=${encodeURIComponent(q)}`)).hits; } catch(e){ err = e; }
       if (my !== seq) return;
@@ -2470,10 +2555,11 @@ VIEWS.vars = (m) => {
 // "How to fix" text per variable status (VFIX), tag status (TFIX) and performance finding (PFIX).
 const VFIX = {read_never_set: "Set it where it should be set (a script, or the Variables list on the object in the toolset), fix the name if it is a typo (see 'similar name'), or remove the read.",
   set_never_read: "Nothing reads it: remove the set if it is left over, or add the check that was meant to use it.",
+  runtime_set: "Nothing to fix if that write is the setter you meant (the line is named in the detail).",
   type_mismatch: "Read it with the same type it is set with (GetLocalString for a string, GetLocalInt for an int), or change the setter.",
   case_twin: "Use one spelling everywhere (Find & replace, whole word, 'match capitals' ticked).",
   similar_name: "Probably a typo: make both spellings the same (Find & replace, 'match capitals' ticked)."};
-const VSTAT = {read_never_set: "read, never set", set_never_read: "set, never read", type_mismatch: "wrong type", case_twin: "capital letters differ", similar_name: "similar name", ok: "ok"};
+const VSTAT = {read_never_set: "read, never set", runtime_set: "set under a run-time name", set_never_read: "set, never read", type_mismatch: "wrong type", case_twin: "capital letters differ", similar_name: "similar name", ok: "ok"};
 // Variables tab: status tiles, filters and a detail panel; opens filtered to warnings when there are any.
 function varsTab(host, va){
   const vs = va.variables, cnt = k => vs.filter(v => v.status === k).length;
@@ -2940,6 +3026,9 @@ VIEWS.map = async (m) => {
       <div class="tile"><div class="v">${sm.tiles ? Math.floor(sm.drawn * 1000 / sm.tiles) / 10 : 100}%</div><div class="l">of tiles drawn${sm.missing_tiles ? ` · <span style="color:var(--critical-text)">${fmtN(sm.missing_tiles)} with no minimap image</span>` : ""}${sm.holes ? ` · <span style="color:var(--critical-text)">${fmtN(sm.holes)} holes (dark red)</span>` : ""}</div></div>
       <div class="tile click" role="button" tabindex="0" data-mtab="chk"><div class="v"${cnt("error") ? ' style="color:var(--critical-text)"' : ""}>${fmtN(cnt("error"))} / ${fmtN(cnt("warning"))}</div><div class="l">errors / warnings found (Checks tab)</div></div></div>
     ${sm.base_game ? "" : `<div class="note warn">The base game was not read (set the game folder in Settings and analyse again): tiles from base-game tilesets are drawn grey.</div>`}
+    ${[["sources_gone", "no longer where this analysis found them - moved or renamed since. Put them back, or Analyse again for a map of the module as it is now"], ["sources_damaged", "can't be opened now - damaged, or replaced by another kind of file. Restore a good copy"], ["sources_changed", "changed since this analysis - files it recorded in them are gone. Analyse again"]].filter(([k]) => (sm[k] || []).length).map(([k, t]) => `<div class="note warn">${fmtN(sm[k].length)} hak(s) or folder(s) ${t} (${esc(sm[k].slice(0, 4).join(", "))}${sm[k].length > 4 ? "..." : ""}). The map used the next copy (another hak, the module or the base game); findings about what only they held are notes.</div>`).join("")}
+    ${(sm.unlisted_areas || []).length ? `<div class="note">${fmtN(sm.unlisted_areas.length)} area file(s) in the module or its haks are not in the module's area list, so the game never loads them and they are not drawn or checked: ${esc(sm.unlisted_areas.slice(0, 6).join(", "))}${sm.unlisted_areas.length > 6 ? "..." : ""}.</div>` : ""}
+    ${sm.game_gone ? `<div class="note warn">The game folder this analysis read can't be read now (moved, or set to another folder): tiles from the game's own tilesets are drawn grey. Set the game folder in Settings, or put it back.</div>` : ""}
     <div id="mpt"></div><div id="mpb"></div>`;
   m.querySelectorAll("[data-mtab]").forEach(b => b.onclick = () => { st.tab = b.dataset.mtab; draw(); });
   const draw = () => {
@@ -3874,7 +3963,7 @@ function objectDetails(det){
   if (!det) return "";
   const sw = v => /^#[0-9A-F]{6}$/.test(v) ? `<span class="swatch" style="background:${v}"></span>` : "";
   let H = `<h3>Scripts (${det.scripts.length})</h3>` + (det.scripts.length ? `<table class="dt small"><thead><tr><th>Event</th><th>Script</th></tr></thead><tbody>${det.scripts.map(x =>
-    `<tr><td>${esc(x.event)}${x.event !== x.field ? ` <span class="muted mono">${esc(x.field)}</span>` : ""}</td><td>${nl("script:" + x.script.toLowerCase(), x.script)}${x.found ? "" : ` <span class="chip">not found</span>`}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted">No event scripts set.</p>`);
+    `<tr><td>${esc(x.event)}${x.event !== x.field ? ` <span class="muted mono">${esc(x.field)}</span>` : ""}</td><td>${nl("script:" + x.script.toLowerCase(), x.script)}${scriptWhere(x.found)}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted">No event scripts set.</p>`);
   H += `<h3>Variables (${det.variables.length})</h3>` + (det.variables.length ? `<table class="dt small"><thead><tr><th>Name</th><th>Type</th><th>Value</th></tr></thead><tbody>${det.variables.map(v =>
     `<tr><td>${nl("var:" + v.name, v.name)}</td><td>${esc(v.type)}</td><td class="mono">${esc(v.value)}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted">No variables set in the toolset.</p>`);
   const it = det.item_scripts;
@@ -3882,7 +3971,7 @@ function objectDetails(det){
     // where this item's scripts live: the tag-based script(s) the game runs for it, the module events that run
     // them, and every script or conversation that names the item's tag
     H += `<h3>Item scripts${it.tag ? ` (tag <span class="mono">${esc(it.tag)}</span>)` : ""}</h3>`;
-    H += it.tag_based.length ? it.tag_based.map(x => `<div class="small">${nl("script:" + x.script.toLowerCase(), x.script)}${x.found ? "" : ` <span class="chip">not found</span>`} <span class="muted">- ${esc(x.how)}${x.events.length ? "; handles: " + x.events.map(esc).join(", ") : "; runs for every item event (it doesn't check which)"}</span></div>`).join("")
+    H += it.tag_based.length ? it.tag_based.map(x => `<div class="small">${nl("script:" + x.script.toLowerCase(), x.script)}${scriptWhere(x.found)} <span class="muted">- ${esc(x.how)}${x.events.length ? "; handles: " + x.events.map(esc).join(", ") : "; runs for every item event (it doesn't check which)"}</span></div>`).join("")
       : `<p class="small muted">No tag-based script: no script is named after this item's tag${it.tag ? ` (${esc(it.tag)}.nss)` : ""}.</p>`;
     if (it.tag_based.length && it.module_events.length) H += `<div class="small muted" style="margin-top:4px">Run from the module's item events: ${it.module_events.map(e => `${esc(e.event)} ${nl("script:" + e.script, e.script)}`).join(" · ")}</div>`;
     if (it.lookups.length) H += `<details class="small" ${it.lookups.length <= 8 ? "open" : ""}><summary><b>${it.lookups.length}</b> script(s)/conversation(s) name this tag</summary>${it.lookups.map(l => `<div>${nl(l.node, l.label)} <span class="muted">${esc(l.via)}</span></div>`).join("")}</details>`;

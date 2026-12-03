@@ -120,8 +120,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
+import time
 from collections import Counter, defaultdict, deque
 
 import nwn_describe
@@ -167,7 +169,7 @@ ASSET_REVIEW_PATTERNS = [
               "rows, not through a name another file mentions"),
 ]
 # Item fields left out of an item's function signature (func_sig), so items that differ only in name, tag or looks
-# still group as "same stats, different name/look" duplicates.
+# still group as "same stats, different name/look" duplicates (the tag counts for items that cast a spell).
 ITEM_COSMETIC = {"TemplateResRef", "Tag", "LocalizedName", "Description", "DescIdentified", "Comment",
                  "PaletteID", "ModelPart1", "ModelPart2", "ModelPart3", "Cloth1Color", "Cloth2Color",
                  "Leather1Color", "Leather2Color", "Metal1Color", "Metal2Color", "Identified", "Stolen"}
@@ -718,8 +720,8 @@ def object_details(db, g, node):
 
     db: the analysis index (read-only); g: the graph (to say whether a named script exists); node: "bp:<resref>.<ext>"
     (a blueprint), "inst:<area>:<path>" (a placed object - its struct in the area's .git), "area:<resref>" or
-    "module". scripts: every event slot with a script, [dict(event, field, script, found)] - found is False when no
-    module, hak or base-game copy is known; variables: the object's own Variables, [dict(name, type, value)]; props:
+    "module". scripts: every event slot with a script, [dict(event, field, script, found)] - found is "module" (module
+    or hak), "base" (the base game) or "" when no copy is known (_script_found); variables: the object's own Variables, [dict(name, type, value)]; props:
     [[group, label, value]] - every other single value set on it, lists shown as counts. Areas get area_details'
     properties instead. Reads the copy the game uses. Never raises (None when the object has no readable file)."""
     try:
@@ -751,7 +753,7 @@ def object_details(db, g, node):
         return None
     if node.startswith("area:"):
         det = area_details(db, node[5:]).get(node[5:].lower(), {})
-        scripts = [dict(event=lab, field=lab, script=v, found=_script_found(g, v))
+        scripts = [dict(event=lab, field=lab, script=v, found=_script_found(g, v, db))
                    for grp, lab, v in det.get("props", []) if grp == "Scripts" and v]
         return dict(scripts=scripts, variables=det.get("variables", []),
                     props=[p_ for p_ in det.get("props", []) if p_[0] != "Scripts"])
@@ -762,7 +764,7 @@ def object_details(db, g, node):
             if typ == "resref" and (nwn_index.SCRIPT_LABEL_RE.match(label) or label in ("EndConversation", "EndConverAbort")):
                 if value:
                     nm = EVENT_NAMES.get(label, label[4:] if label.startswith("Mod_") else label)
-                    scripts.append(dict(event=nm, field=label, script=value, found=_script_found(g, value)))
+                    scripts.append(dict(event=nm, field=label, script=value, found=_script_found(g, value, db)))
             elif typ not in ("list", "struct"):
                 props.append(["Properties", label, _area_value(label, value)])
             continue
@@ -781,6 +783,12 @@ def object_details(db, g, node):
         if vr.get("Name"):
             t = nwn_varaudit.VT_TYPES.get(str(vr.get("Type", "")), "int")
             vs.append(dict(name=vr["Name"], type=t, value=vr.get("Value") if vr.get("Value") is not None else f"({t})"))
+    # an item's properties in words ("Enhancement Bonus +3"), one row each, after the counts (nwn_itemprops)
+    import nwn_itemprops
+    ip = nwn_itemprops.from_fields(rows, prefix)
+    if ip:
+        with_names = nwn_itemprops.describe_all(db, ip)
+        props += [["Item properties", str(i + 1), t] for i, t in enumerate(with_names)]
     out = dict(scripts=scripts, variables=vs, props=props)
     if node.endswith(".uti") or (node.startswith("inst:") and any(p_[1] == "BaseItem" for p_ in props)):
         out["item_scripts"] = item_scripts(db, g, node, next((p_[2] for p_ in props if p_[1] == "Tag"), ""),
@@ -824,7 +832,7 @@ def item_scripts(db, g, node, tag, resref=""):
                 except sqlite3.Error:
                     pass
                 evs = [ITEM_EVENTS[e] for e in ITEM_EVENTS if re.search(r"\bX2_ITEM_EVENT_" + e + r"\b", src)]
-                tb.append(dict(script=d[7:], how=v or "tag-based script", events=evs, found=_script_found(g, d[7:])))
+                tb.append(dict(script=d[7:], how=v or "tag-based script", events=evs, found=_script_found(g, d[7:], db)))
     mods = [dict(event=MODULE_ITEM_EVENTS[v], script=d[7:]) for d, k, v in (g.fwd.get("module", []) if g is not None else [])
             if k == "module_event" and v in MODULE_ITEM_EVENTS]
     looks = []
@@ -835,13 +843,25 @@ def item_scripts(db, g, node, tag, resref=""):
     return dict(tag=tag, tag_based=tb, module_events=mods, lookups=looks)
 
 
-def _script_found(g, name):
-    """Does a script of this name exist in the module, a loaded hak or the loaded base game? (the graph's node)"""
-    nd = g.nodes.get(f"script:{str(name).lower()}") if g is not None else None
-    return bool(nd and nd.get("in_module"))
+def _script_found(g, name, db=None):
+    """Where a script of this name exists: "module" (the module or a loaded hak - the graph's node), "base" (the base
+    game's key/BIF files or its override folders, from the index's base_resources: the base game is not indexed file by
+    file - a tester saw x2_def_* "not found" on a creature, 2026-11-09), or "" when nowhere. Never raises."""
+    nm = str(name).lower()
+    nd = g.nodes.get(f"script:{nm}") if g is not None else None
+    if nd and nd.get("in_module"):
+        return "module"
+    try:
+        if db is not None and db.execute("SELECT 1 FROM base_resources WHERE name IN (?, ?) LIMIT 1",
+                                         (nm + ".ncs", nm + ".nss")).fetchone():
+            return "base"
+    except sqlite3.Error:
+        pass                            # an index without base_resources (the base game wasn't read)
+    return ""
 
 
 # the index's detail for an include no loaded source has (nwn_index: '#include "x" not found in module (line 5)')
+PLACES_MAX = 1000      # lines kept in an issue's `places` list (the Issues page's "All N places")
 LACKING_MAX = 200      # names kept in a library finding's `lacking` list (lacking_count has them all)
 # A place in a script's text is line * POS_LINE + column: "int Fn(); int G() { return Fn(); }" declares Fn before
 # the call on the same line (the official compiler accepts it; a third adversarial pass)
@@ -881,6 +901,165 @@ def include_notes(issues, haks_missing):
             i["detail"] += (f" - {len(haks_missing)} hak(s) the module lists were not found ({names}) and it may be "
                             "in one of them")
             n_ += 1
+    return n_
+
+
+# "Missing" findings that a hak the module lists but the analysis couldn't load may well provide (its scripts,
+# conversations, blueprints, areas, the tags of objects in its areas). While such a hak is missing they are notes: the
+# one error to act on is hak_not_loaded. Running the toolkit as a tester would, on a module whose hak wasn't found,
+# gave 102 errors - 100 of them these - and area_without_are's advice to delete the "leftover" files of areas whose
+# .are sits in that hak. (The base game not being read is different: names that look like the game's are notes
+# already - is_base - and the rest stay errors with the "may be there" hint.)
+# (not missing_quest: the journal is the module's own module.jrl, which no hak provides)
+HAK_MISSING_SOFT = {"missing_script", "missing_conversation", "missing_blueprint", "missing_creature_item",
+                    "unknown_tag", "area_without_are", "missing_include"}
+
+
+def soften_hak_missing(issues, haks_missing):
+    """Lower HAK_MISSING_SOFT errors and warnings to notes while a listed hak wasn't loaded, saying so in the detail
+    (the fix then starts with "First load the missing haks": nwn_fixes._missing_hint). Each keeps its real severity
+    in `was`, which the build audit judges by: without it an edit that added a missing conversation and script to
+    such a module passed the audit as two notes (an adversarial pass). Changes issues in place; returns how many
+    were lowered. Does nothing when every hak was loaded."""
+    if not haks_missing:
+        return 0
+    names = ", ".join(haks_missing[:4]) + ("..." if len(haks_missing) > 4 else "")
+    k = 0
+    for i in issues:
+        if i["category"] in HAK_MISSING_SOFT and i["severity"] != "info":
+            i.setdefault("was", i["severity"])
+            i["severity"] = "info"
+            if "not loaded" not in i["detail"]:
+                i["detail"] += f" ({len(haks_missing)} hak(s) the module lists were not loaded - it may be there)"
+            i["detail"] += f" - a note until the hak is found: {names}"
+            k += 1
+    return k
+
+
+def group_not_compiled(issues, db):
+    """A folder of sources with nothing compiled (a script package's repository, a module kept as text): when more
+    than 25 scripts are "not compiled" and no script in the module or its haks has an .ncs, each becomes a note and
+    one module warning says it once (1,196 warnings on a package's sources). The notes keep `was` = "warning", so the
+    build audit sees the same finding whichever way a build flips the grouping (a build that compiles one script
+    ungroups the rest: not 29 "new" warnings - an adversarial pass), and its edits_compiled check still finds the
+    row of an edited script. Changes issues in place; returns how many were grouped."""
+    rows = [i for i in issues if i["category"] == "not_compiled" and i["severity"] == "warning"
+            and i["node"] != "module"]
+    if len(rows) <= 25 or db.execute("SELECT 1 FROM scripts WHERE has_ncs LIMIT 1").fetchone():
+        return 0
+    for i in rows:
+        i["was"] = "warning"
+        i["severity"] = "info"
+    issues.append(dict(severity="warning", category="not_compiled", node="module", label="module",
+                       detail="none of the module's scripts is compiled - this looks like a folder of sources: more "
+                              "than 25 scripts with main() or StartingConditional() have no .ncs (each listed, and a "
+                              "note of its own). They will not run until compiled",
+                       places=sorted(i["label"] for i in rows)[:1000],
+                       place_nodes=[i["node"] for i in sorted(rows, key=lambda x: x["label"])][:1000]))
+    return len(rows)
+
+
+def found_elsewhere_all(meta):
+    """meta found_elsewhere as a dict ({"name.ext": [place, ...]}); {} when absent or unreadable."""
+    try:
+        out = json.loads(meta.get("found_elsewhere") or "{}")
+        return out if isinstance(out, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def write_report(out_dir, report):
+    """Write report.json so that a failure never leaves a cut-off file.
+
+    The report is written beside (report.json.tmp) and moved into place. It happened: a name that can't be written
+    as text stopped json.dump half way and no page could open the analysis. A character UTF-8 can't hold becomes "?"
+    (inside a string, so the JSON stays whole). On Windows the move is refused while another program has
+    report.json open (the dashboard answering a page, a virus scanner): it is tried for about two seconds, then the
+    file is written in place as before, complete because the text was already produced. Raises OSError only when
+    even that fails."""
+    path, tmp = os.path.join(out_dir, "report.json"), os.path.join(out_dir, "report.json.tmp")
+    with open(tmp, "w", encoding="utf-8", errors="replace") as fh:
+        json.dump(report, fh, ensure_ascii=False)
+    for _try in range(10):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.2)
+    with open(tmp, "rb") as src, open(path, "wb") as dst:        # in place: the content is already whole
+        shutil.copyfileobj(src, dst)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+
+
+ELSEWHERE_FIX = (
+    # (words only that kind of place uses - never a file name's -, what to do); the first place that has advice leads
+    # the issue's How to fix
+    ("the toolset's working folder temp0", "Save the module in the toolset (File > Save), then Analyse again: the "
+                                           "file is in the toolset's working copy only."),
+    ("another module file in the same folder", "Check which module file the toolset has open: the Overview names the "
+                                               "file this analysis read. If you work on the other one, analyse that "
+                                               "file instead."),
+    ("', which module.ifo does not list", "Add that hak to the module (toolset: Edit > Module Properties > Custom "
+                                          "Content), then Analyse again."),
+    ("the development folder (only on this computer", "Players don't have your development folder: import the file "
+                                                      "into the module."),
+    ("the module has it but it could not be read", "The module's own copy is damaged: restore it from a backup or "
+                                                   "save it again in the toolset."),
+)
+
+
+def _elsewhere_advice(places):
+    """What to do about the first place that has advice (ELSEWHERE_FIX), or "". A place's own words are matched at
+    its start, so a hak that happens to be called temp0 is still a hak."""
+    for p in places:
+        for key, what in ELSEWHERE_FIX:
+            if p.startswith(key) or (key.startswith("'") and key in p and p.startswith("hak '")):
+                return what
+    return ""
+
+
+def add_found_elsewhere(issues, found):
+    """Say where a "missing" script, include or conversation was found outside what the game loads.
+
+    issues: the finished issue list (changed in place); found: nwn_index.find_missing_elsewhere's result
+    ({"name.ext": [place, ...]}; anything else is ignored). For each missing_script, missing_include (errors and
+    warnings) and missing_conversation issue whose file was found in the toolset's working folder, another module
+    file, the development folder or an unlisted hak: the places become issue["elsewhere"], the detail ends
+    ". Found elsewhere: ...", and its How to fix starts with what to do about the first place (ELSEWHERE_FIX). The
+    finding itself stands: the game doesn't load those places. Run last, after the fixes, so no other step's wording
+    changes; the tail is left out of every signature (nwn_sheets.without_elsewhere: accepted issues, the audit).
+    Running it twice changes nothing more. Returns how many issues were changed; never raises."""
+    n_ = 0
+    if not isinstance(found, dict) or not found:
+        return 0
+    for i in issues:
+        try:
+            if i.get("elsewhere"):
+                continue
+            cat, names = i.get("category"), []
+            if cat == "missing_script" and str(i.get("node", "")).startswith("script:"):
+                names = [i["node"][7:] + ".nss", i["node"][7:] + ".ncs"]
+            elif cat == "missing_include" and i.get("severity") != "info":
+                m = re.search(r'#include "([^"]+)"', i.get("detail", ""))
+                names = [m.group(1).lower() + ".nss"] if m else []
+            elif cat == "missing_conversation" and str(i.get("node", "")).startswith("dlg:"):
+                names = [i["node"][4:] + ".dlg"]
+            places = list(dict.fromkeys(str(p) for nm in names for p in (found.get(nm) or [])
+                                        if isinstance(found.get(nm), list)))
+            if not places:
+                continue
+            i["elsewhere"] = places
+            i["detail"] = str(i.get("detail", "")).rstrip(". ") + ". Found elsewhere: " + "; ".join(places)
+            todo = _elsewhere_advice(places)
+            if todo:
+                rest = re.sub(r"^Otherwise[,:]?\s+", "", str(i.get("fix") or ""))
+                i["fix"] = (todo + " Otherwise: " + rest[:1].lower() + rest[1:]) if rest else todo
+            n_ += 1
+        except Exception:  # noqa - a note about where a file is must never stop the analysis
+            continue
     return n_
 
 
@@ -1346,7 +1525,7 @@ def run_analysis(out_dir, verbose=True):
         Without the install's file list it falls back to a guess from common base-game name prefixes (nw_, x2_ ...,
         nwn_index.BASE_GAME_PREFIXES)."""
         nd_ = g.nodes.get(nid, {})
-        name_ = nd_.get("name", nid)
+        name_ = nd_.get("name") or nid.split(":", 1)[-1]     # a name the graph has no node for (a variable's value)
         if base_names:
             files_ = [f"{f['resref']}.{f['ext']}" for f in files_by_node.get(nid, [])]
             if nid.startswith("script:"):
@@ -1403,21 +1582,32 @@ def run_analysis(out_dir, verbose=True):
     for nid, nd in g.nodes.items():
         if nd["in_module"]:
             continue
-        refs = g.rev.get(nid, [])
+        # references that only the game's own includes make (their #include lines, read from the game's data by
+        # nwn_index.follow_base_includes) are the game's business, not the module's: no note for them
+        refs = [r_ for r_ in g.rev.get(nid, []) if "(the game's " not in (r_[2] or "")]
         if not refs:
             continue
         t = nd["type"]
         who = ", ".join(sorted({g.label(s) for s, k, v in refs})[:4])
         if t == "conversation":
             issues.append(dict(severity="info" if is_base(nid) else "error", category="missing_conversation", node=nid,
-                               label=nid, detail=f"Conversation '{nd['name']}' not found; used by {who}" + not_loaded_hint))
+                               label=nid, detail=f"Conversation '{nd['name']}' not found; used by {who}" + not_loaded_hint,
+                               # the text names four users; All places lists every one
+                               places=sorted({g.label(s) for s, k, v in refs})[:200]))
         elif t == "quest":
             issues.append(dict(severity="error", category="missing_quest", node=nid, label=nid,
                                detail=f"Journal quest '{nd['name']}' not in module.jrl; used by {who}"))
         elif t == "tag" and any(k == "tag_ref" for s, k, v in refs):
-            issues.append(dict(severity="warning", category="unknown_tag", node=nid, label=nid,
+            # the game's own item blueprints carry their resref as the tag (nw_it_picks003.uti: NW_IT_PICKS003): a
+            # script looking for a thieves' tool or a potion the game ships finds it on whoever carries one in - a note
+            # (trying the toolkit on the game's Kingmaker module). Items only: a game creature or placeable nothing
+            # places or creates can't be found by its tag, so that stays a warning (an independent review)
+            base_bp = f"{nd['name'].lower()}.uti" if f"{nd['name'].lower()}.uti" in base_names else None
+            issues.append(dict(severity="info" if base_bp else "warning", category="unknown_tag", node=nid, label=nid,
                                detail=f"Looked up by tag '{nd['name']}' but no object in the module has that tag "
-                                      f"(fine if created at runtime); used by {who}"))
+                                      f"(fine if created at runtime); used by {who}"
+                                      + (f" - the tag of the game's own blueprint {base_bp}, which players can carry"
+                                         if base_bp else "")))
         elif t == "blueprint":
             kinds = {k for s, k, v in refs}
             # where a builder may still have the file (the toolset's temp0, an unlisted hak ...: nwn_index
@@ -1439,7 +1629,8 @@ def run_analysis(out_dir, verbose=True):
                                if placed else "")
                 issues.append(dict(severity=sev, category="missing_blueprint", node=nid, label=nid,
                                    detail=f"Blueprint '{nd['name']}' is spawned/given but not found in module; used by {who}" +
-                                          not_loaded_hint + placed_note + where_note))
+                                          not_loaded_hint + placed_note + where_note,
+                                   places=sorted({g.label(s) for s, k, v in refs})[:200]))
         elif t == "script" and is_base(nid):
             issues.append(dict(severity="info", category="base_game_script", node=nid, label=nid,
                                detail=f"Uses base-game script '{nd['name']}' (not in module, supplied by the game); used by {who}"))
@@ -1485,11 +1676,25 @@ def run_analysis(out_dir, verbose=True):
                             different=sum(1 for v in by_file.values() for r in v if not r[2]))
     if by_file:
         n_fields = sum(len(v) for v in by_file.values())
+        # the files, most fields first, in the warning itself (the per-file rows are info notes, hidden by default, and
+        # the warning's "module" link opens module.ifo - a tester: "completely useless as it doesn't give me any
+        # resref"); every field is in reports/locstrings.csv. The detail is unchanged so ticks still match.
+        order = sorted(by_file, key=lambda k: (-len(by_file[k]), file_by_id[k]["relpath"]))
         issues.append(dict(severity="warning", category="locstring_both", node="module", label="module",
                            detail=f"{n_fields} text field(s) in {len(by_file)} file(s) hold both a talk-table number "
                                   "and their own text: players whose game language has that text see it, everyone "
                                   "else sees the talk-table line instead - harmless if every player uses the same "
-                                  "language as the toolset, wrong text for the others (see the per-file notes)"))
+                                  "language as the toolset, wrong text for the others (see the per-file notes)",
+                           places=[f"{file_by_id[k]['relpath']}: {len(by_file[k])} field(s) - "
+                                   f"{sum(1 for r in by_file[k] if r[2])} the same as the talk-table line, "
+                                   f"{sum(1 for r in by_file[k] if not r[2])} different - "
+                                   + ", ".join(r[0] for r in by_file[k][:3]) + (" ..." if len(by_file[k]) > 3 else "")
+                                   for k in order[:PLACES_MAX]],
+                           place_nodes=[file_by_id[k]["node"] for k in order[:PLACES_MAX]]))
+    locstring_fields = [dict(file=file_by_id[k]["relpath"], resref=file_by_id[k]["relpath"].rsplit(".", 1)[0],
+                             field=p, strref=sr, same_as_talk_table="yes" if same else "no", text=t, talk_table_text=tt)
+                        for k in sorted(by_file, key=lambda k: file_by_id[k]["relpath"])
+                        for p, sr, same, t, tt in by_file[k]]
     for res, srcs in db.execute("SELECT * FROM conflicts"):
         # haks that carry the same model/texture/material are layered on purpose (load order picks one - the Hak
         # catalogue shows which): an info note. A warning only when the module's own copy or the override is involved
@@ -1561,9 +1766,9 @@ def run_analysis(out_dir, verbose=True):
     proto_any = re.compile(r"^[ \t]*(?:const\s+)?(?:int|float|string|object|void|vector|location|effect|event|talent|"
                            r"itemproperty|action|json|cassowary|sqlquery|struct\s+\w+)\s+(\w+)\s*\([^;{)]*\)\s*[;{]",
                            re.M)
-    for fid_, nm_, src_ in db.execute("SELECT file_id, name, source FROM scripts"):
-        if win_fid.get(nm_) != fid_ or not src_:
-            continue
+    def read_copy(nm_, src_):
+        """Note script nm_'s #include lines, declarations, definitions and calls from its text src_ (the judged
+        copy, or a base-game include read from the game's data). Never raises."""
         code_, incs_, _l = nwn_index.lex_nss(src_)
         inc_children[nm_] = sorted(incs_)
         bare_ = nwn_index.STRING_LIT_RE.sub('""', code_)
@@ -1595,6 +1800,45 @@ def run_analysis(out_dir, verbose=True):
                 fc_.setdefault(m_.group(1), k_ * POS_LINE + m_.start())
         first_calls[nm_] = fc_
         global_calls[nm_] = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", "".join(blank_all)))
+
+    for fid_, nm_, src_ in db.execute("SELECT file_id, name, source FROM scripts"):
+        if win_fid.get(nm_) == fid_ and src_:
+            read_copy(nm_, src_)
+    # includes the module and haks don't have are the base game's (x3_inc_horse, x0_i0_spells...): read from the game's
+    # data so chains through them are followed - a tester's library reached its definer only through x3_inc_horse ->
+    # ... -> the module's own copy of x0_i0_partywide, and 64 scripts that compile were named. A name the module or a
+    # hak has is never read from the game (theirs win, nwnlib.source_rank). Without the game's data they stay unread.
+    base_read = set()
+    game_ = None
+    # names a hak or the module has: those copies win. A name only an override folder has is read from the game when
+    # the game has it - the players' copy, and the one the build audit sees (the clean re-analysis has no override)
+    pm_names = {nm_ for (nm_,) in db.execute("SELECT DISTINCT sc.name FROM scripts sc JOIN files f ON f.id=sc.file_id "
+                                             "JOIN sources s ON s.id=f.source_id WHERE s.kind IN ('hak','module')")}
+    todo_ = sorted({c for v in list(inc_children.values()) for _l, c in v if c not in pm_names})
+    while todo_:
+        c = todo_.pop()
+        if c in base_read or c in pm_names:
+            continue
+        if game_ is None:
+            try:
+                game_ = n.BaseGame(meta.get("nwn_root") or None)
+            except Exception:   # noqa - the game's data is optional: its includes then stay unread
+                game_ = n.BaseGame(None)
+        try:
+            raw_ = game_.get(c + ".nss")
+        except Exception:       # noqa - an unreadable game resource is the same as a missing one
+            raw_ = None
+        if not raw_:
+            continue
+        base_read.add(c)
+        for d_ in (own_decl, func_calls):           # an override copy read above gives way to the game's
+            d_.pop(c, None)
+        read_copy(c, n.decode_text(raw_))
+        todo_.extend(x for _l, x in inc_children.get(c, ()) if x not in pm_names and x not in base_read)
+    base_def = defaultdict(set)         # function -> the game includes (read above) that define it
+    for c in base_read:
+        for f_ in func_calls.get(c, {}):
+            base_def[f_].add(c)
 
     def includes_reached(nm):
         """Every script nm #includes, directly or through other includes (names without "script:")."""
@@ -1643,7 +1887,8 @@ def run_analysis(out_dir, verbose=True):
             for x_ in closure_of[nm_]:
                 users_of[x_].add(nm_)
             # the earliest-pasted include that isn't in the module (its contents are unknown), once per script
-            ur = [p_ for x_, p_ in paths_of[nm_].items() if not g.nodes.get(f"script:{x_}", {}).get("in_module")]
+            ur = [p_ for x_, p_ in paths_of[nm_].items()
+                  if x_ not in base_read and not g.nodes.get(f"script:{x_}", {}).get("in_module")]
             if ur:
                 first_unread[nm_] = min(ur)
     def call_line(nm, fn):
@@ -1712,11 +1957,14 @@ def run_analysis(out_dir, verbose=True):
         # the official compiler fails (or the function comes from a base-game/hak include we could not read).
         lib_calls, missing_inc = [], []
         # includes we could not read (base game / hak): any of them may define the function
-        unread = sorted(x_ for x_ in reach_inc if not g.nodes.get(f"script:{x_}", {}).get("in_module"))
+        unread = sorted(x_ for x_ in reach_inc
+                        if x_ not in base_read and not g.nodes.get(f"script:{x_}", {}).get("in_module"))
         for fn in json.loads(calls or "{}"):
             if fn in defined_in and fn not in own:
                 libs = defined_in[fn]
-                hit = next((l_ for l_ in libs if l_ in reach_inc), None)
+                # a game include read from its data that defines fn counts like a module definer (an adversarial pass:
+                # the game's copy defining it gave a false error once the game's includes were read)
+                hit = next((l_ for l_ in list(libs) + sorted(base_def.get(fn, ())) if l_ in reach_inc), None)
                 if hit:
                     lib_calls.append(f"{fn}() from {hit}")
                 else:
@@ -1726,7 +1974,7 @@ def run_analysis(out_dir, verbose=True):
         via_users = {}                  # those calls by the library that defines them (one note, below)
         for fn, lib in missing_inc:
             ncs_note = " A compiled .ncs of this script is in the module, so it compiled at some point." if has_ncs else ""
-            defs = set(defined_in.get(fn, ()))
+            defs = set(defined_in.get(fn, ())) | base_def.get(fn, set())
             users = sorted(users_of.get(name, ()))
             lacking = [u for u in users if not user_has(u, name, fn, defs)] if not has_main and not has_sc else []
             if not has_main and not has_sc and PROTOTYPE_RE(fn).search(src or "") and not lacking:
@@ -1756,8 +2004,11 @@ def run_analysis(out_dir, verbose=True):
                     # a lacking script that pastes an include not in the module (base game, a hak not loaded) BEFORE
                     # the library may get the function from it; one pasted after can't help
                     # (with fn declared above the call, an unread include anywhere may hold its definition)
+                    # (an unread include the library itself pastes above its call counts too: compared with the call's
+                    # place, not the library's first line)
                     unread_u = [u for u in lacking if name in paths_of[u] and u in first_unread and (
-                                first_unread[u] < paths_of[u][name] or declared_above(u, name, fn))]
+                                first_unread[u] < paths_of[u][name] + ((call_line(name, fn) or 0),)
+                                or declared_above(u, name, fn))]
                     sev = "error" if live_lacking and set(live_lacking) - set(unread_u) else "info"
                     if sev == "info":
                         cleared.add(fn)       # the Scripts page doesn't call it a compile error either
@@ -1870,7 +2121,14 @@ def run_analysis(out_dir, verbose=True):
         # top-level fields only (paths without "/" or "[" - not inside a list or struct)
         vals = {lab: v for p_, lab, v in fr if "/" not in p_ and "[" not in p_}
         # what the item does: every field except the cosmetic ones, so look-alikes with equal stats compare equal
-        func_sig = sha(json.dumps(sorted((p_, v) for p_, lab, v in fr if lab not in ITEM_COSMETIC)))
+        # An item that casts a spell (item property 15, Cast Spell - Unique Power and Activate Item are kinds of it) is
+        # told apart by its tag too: the game runs the tag-based script named like the tag, and spells read it -
+        # the game's own dyes (x2_it_dyeC00, x2_it_dyeL02...) share every property and look and differ only in the
+        # tag, whose last digits are the colour x2_s2_dyearmor applies (a tester: "same as keys, dyes are another
+        # item type ... only icon/tag changes")
+        casts = any(lab == "PropertyName" and str(v) == "15" for _p, lab, v in fr)
+        func_sig = sha(json.dumps(sorted((p_, v) for p_, lab, v in fr if lab not in ITEM_COSMETIC
+                                         or (casts and lab == "Tag" and "/" not in p_ and "[" not in p_))))
         qs, users = quest_links(o["node"])
         placed = inst_by_template.get(("item", o["resref"]), [])
         carried = [s for s, k, v in g.rev.get(o["node"], []) if k == "inventory"]
@@ -2027,7 +2285,8 @@ def run_analysis(out_dir, verbose=True):
         if len(nodes) > 1 and set(nodes) not in identical_sets:
             add_group("Item - same stats, different name/look", nodes,
                       "Identical item properties, base item and cost, but a different name, tag or appearance. Usually "
-                      "meant (a rename, a reskin); review before merging. Items with no properties are never grouped.", False)
+                      "meant (a rename, a reskin); review before merging. Items with no properties are never grouped, and items "
+                      "that cast a spell only with the same tag (the tag picks what they do).", False)
     by_tag = defaultdict(list)
     for it in items:
         if it["tag"]:
@@ -2352,8 +2611,14 @@ def run_analysis(out_dir, verbose=True):
                         cname = lits_[-1].lower()
                         starters[cname].append(dict(script=sc_, line=ln, how="starts it", runs=script_runs(sc_)[:3],
                                                     more_runs=0, live=f"script:{sc_}" in live, via=f"{arg} = \"{lits_[-1]}\""))
-                        if f"dlg:{cname}" not in g.nodes or not g.nodes[f"dlg:{cname}"].get("in_module"):
-                            issues.append(dict(severity="error" if f"script:{sc_}" in live else "warning",
+                        # (the game's own conversations - x2_associate, a henchman's - are found, not missing:
+                        # trying the toolkit on the game's ShadowGuard module)
+                        # with the game's file list a game conversation is found (nothing to say); without it,
+                        # a name that looks like the game's is a note, as for a conversation named in a field
+                        if (f"dlg:{cname}" not in g.nodes or not g.nodes[f"dlg:{cname}"].get("in_module")) \
+                                and not (base_names and is_base(f"dlg:{cname}")):
+                            issues.append(dict(severity="info" if is_base(f"dlg:{cname}") else
+                                               "error" if f"script:{sc_}" in live else "warning",
                                                category="missing_conversation", node=f"script:{sc_}", label=sc_,
                                                detail=f"Conversation '{cname}' not found; {sc_} line {ln} starts it "
                                                       f"(through {arg})" + not_loaded_hint))
@@ -2587,6 +2852,42 @@ def run_analysis(out_dir, verbose=True):
         if includes_ai(name) or any(re.search(r"\b" + fn + r"\s*\(", code) for fn in AI_CALLS):
             return True
         return False
+    # Combat dummies and the "object" creatures (chairs, candles, flames... shown through a creature) stand still and
+    # take hits on purpose: no combat AI is expected of them (a tester: "creatures with an appearance of a combat dummy
+    # should not report missing AI scripts"). Their appearance.2da rows are found by the row's look: a LABEL naming a
+    # dummy, or the NAME column cmbtdummy the game's own rows use (201 combat_dummy, 431-469 object*). The table is
+    # the players' copy: the first-listed hak's or the module's, else the game's (row 201 when neither can be read).
+    def dummy_appearances():
+        """Rows (ints) of appearance.2da whose creature is a dummy or an object. Never raises."""
+        cells = defaultdict(dict)
+        win_ = db.execute("SELECT f.id FROM files f JOIN sources s ON s.id=f.source_id WHERE lower(f.relpath)="
+                          "'appearance.2da' AND s.kind IN ('hak','module') "
+                          f"ORDER BY {n.source_rank_sql()}, s.id LIMIT 1").fetchone()
+        if win_:
+            for row_, col_, val_ in db.execute("SELECT row, col, value FROM twoda WHERE file_id=?", (win_[0],)):
+                cells[row_][str(col_).upper()] = str(val_ or "")
+        if not cells:
+            try:
+                raw_ = n.BaseGame(meta.get("nwn_root") or None).get("appearance.2da")
+                t_ = n.read_2da(n.decode_text(raw_)) if raw_ else None
+            except Exception:       # noqa - an unreadable table: the game's known row below
+                t_ = None
+            if t_ is not None:
+                for i_, (_lab, vals_) in enumerate(t_.rows):
+                    cells[str(i_)] = {str(c_).upper(): str(v_ or "") for c_, v_ in zip(t_.columns, vals_)}
+        if not cells:
+            return {201}                # no table could be read: the game's own combat_dummy row
+        return {int(r_) for r_, c_ in cells.items() if str(r_).isdigit() and (
+            "dummy" in c_.get("LABEL", "").lower() or c_.get("NAME", "").lower() == "cmbtdummy"
+            or c_.get("RACE", "").lower().startswith("c_cmbtdummy"))}
+    dummy_rows = dummy_appearances()
+    appearance_of = {}                  # creature node -> appearance.2da row
+    for node_, val_ in db.execute(
+            "SELECT o.node, fi.value FROM objects o JOIN fields fi ON fi.file_id=o.file_id AND fi.label='Appearance_Type' "
+            "AND fi.path = CASE WHEN o.is_blueprint=1 THEN 'Appearance_Type' ELSE o.path || '/Appearance_Type' END "
+            "WHERE o.class='creature'"):
+        if str(val_ or "").lstrip("-").isdigit():
+            appearance_of[node_] = int(val_)
     ai_findings = []
     creature_slots = defaultdict(dict)
     for relpath, node, label, value in db.execute(
@@ -2603,8 +2904,11 @@ def run_analysis(out_dir, verbose=True):
     for node, slots in creature_slots.items():
         if node.startswith("inst:") and not slots:
             continue
+        if appearance_of.get(node) in dummy_rows:
+            continue                    # a combat dummy or an object creature: no AI wanted
         problems = []
         empty = [AI_SLOTS[s_] for s_ in COMBAT_SLOTS if s_ in slots and not slots[s_]]
+        all_empty = len(empty) == len(COMBAT_SLOTS)
         if node.startswith("bp:") and all(s_ in slots for s_ in COMBAT_SLOTS) and empty:
             problems.append("empty combat event(s): " + ", ".join(empty) + " - will not react to being attacked")
         for s_ in COMBAT_SLOTS:
@@ -2619,7 +2923,11 @@ def run_analysis(out_dir, verbose=True):
             ai_findings.append(dict(node=node, label=g.label(node), where=g.breadcrumb(node) if node.startswith("inst:") else "Palette (blueprint)",
                                     problems=problems, slots={AI_SLOTS.get(k_, k_): v_ for k_, v_ in slots.items()}))
             for p_ in problems:
-                issues.append(dict(severity="warning", category="creature_ai", node=node, label=g.label(node), detail=p_))
+                # every combat event cleared is a choice, not a slip (the game's own modules: "Cinematic Faction
+                # Holder", "Door Basher"... - cutscene actors, faction holders): a note; one or two left empty among
+                # the others stays a warning. The text is unchanged, so "by design" ticks still match.
+                issues.append(dict(severity="info" if p_.startswith("empty combat") and all_empty else "warning",
+                                   category="creature_ai", node=node, label=g.label(node), detail=p_))
 
     # ------------------------------------------------------------- skins & hides (creature items)
     nwn_progress.stage("analysis", "Analysis: skins and hides")
@@ -2693,7 +3001,8 @@ def run_analysis(out_dir, verbose=True):
             if not unknown_base:
                 issues.append(dict(severity="error", category="missing_creature_item", node=f"bp:{item}.uti", label=f"{item}.uti",
                                    detail=f"creature hide/weapon '{item}' is equipped by {len(eq)} creature(s) but the blueprint "
-                                          "is not in the module (base game/hak, or deleted)"))
+                                          "is not in the module (base game/hak, or deleted)" + not_loaded_hint,
+                                   places=[g.label(o_) for o_, _sl, _f in eq][:200]))
     skins.sort(key=lambda x: (not x["type"].startswith("MISSING"), -len(x["worn_by"]), x["resref"]))
 
     # ------------------------------------------------------------- load & performance
@@ -2856,10 +3165,15 @@ def run_analysis(out_dir, verbose=True):
             print("  map checks failed:", ex)
 
     # ------------------------------------------------------------- known NWN:EE pitfalls (nwn_lints)
+    report_extra = {}                         # per-row lists a lint hands over for a CSV (not kept in report.json)
     try:
         import nwn_lints
-        for li in nwn_lints.run_all(db, g, base_names):
+        # inc_children: each script's #include lines from the copy the compiler uses (the first-listed hak's or the
+        # module's; game includes from the game's data) - include_depth walks those, never every copy's lines merged
+        for li in nwn_lints.run_all(db, g, base_names, inc_order=inc_children, game_includes=base_read):
             li.setdefault("label", g.label(li["node"]) if li["node"] in g.nodes else li["node"])
+            if "rows" in li:                          # portrait_files: every row, for reports/portraits_missing.csv
+                report_extra["portrait_rows"] = li.pop("rows")
             issues.append(li)
         issues.sort(key=lambda i: (sev_order.get(i["severity"], 3), i["category"], i["label"]))
     except Exception as ex:  # noqa
@@ -2876,6 +3190,8 @@ def run_analysis(out_dir, verbose=True):
         print(" ", cf_summary["error"])
     # problems that only sit in unused content become info notes (see UNUSED_DOWNGRADE)
     issues_in_unused = downgrade_unused(issues, g, live)
+    soften_hak_missing(issues, haks_missing)
+    group_not_compiled(issues, db)
     issues.sort(key=lambda i: (sev_order.get(i["severity"], 3), i["category"], i["label"]))
 
     # ------------------------------------------------------------- summary
@@ -2941,17 +3257,20 @@ def run_analysis(out_dir, verbose=True):
                   # held when analysed, so the page can tell "loaded since - Analyse again"
                   db_named=[dict(node=k, label=g.label(k)) for k in db_named[:5000]], db_named_count=len(db_named),
                   db_words=len(db_words), db_words_sig=words_signature(db_words),
-                  same_stats_rules=1, runtime_tag_rules=1, library_include_rules=2, locstring_rules=locstring_rules, locstring_counts=locstring_counts,
+                  same_stats_rules=2, runtime_tag_rules=1, library_include_rules=4, locstring_rules=locstring_rules, locstring_counts=locstring_counts,
                   map_summary=map_summary,
                   asset_duplicates=asset_dups, deletions=deletions, areas=areas, conversations=convs, conversation_dynamic_starts=dyn_starts[:300], quests=quests,
                   inferred_quests=inferred, var_audit=var_audit, pw_performance=pw_perf, factions=factions, databases=databases,
                   files=file_rows, models=models, hierarchy=g.hierarchy(),
                   breadcrumbs={nid: g.breadcrumb(nid) for nid in g.nodes if nid.startswith("inst:")},
                   impact=impact,
-                  labels={nid: nd["label"] for nid, nd in g.nodes.items()})
+                  labels={nid: nd["label"] for nid, nd in g.nodes.items()},
+                  locstring_fields=locstring_fields, portrait_rows=report_extra.get("portrait_rows", []))
     if not map_summary.get("error"):
-        report["map_checks"] = 1         # REANALYSE: left out when the checks failed, so Overview offers Analyse again
+        report["map_checks"] = 2         # 2: areas kept in a hak checked too (1.5.12). REANALYSE: left out when the checks failed, so Overview offers Analyse again
         report["tile_checks"] = 1        # REANALYSE: holes in areas' tiles (nwn_minimap.tile_holes), same run
+    import nwn_compile
+    report["include_depth_limit"] = nwn_compile.include_depth()   # the nesting limit include_depth judged by
     report["class_feats_summary"] = cf_summary
     if not cf_summary.get("error"):
         report["class_feats"] = 1        # REANALYSE: the classes' feat tables (nwn_classfeats)
@@ -2959,10 +3278,17 @@ def run_analysis(out_dir, verbose=True):
     write_csvs(out_dir, report)          # CSVs carry everything (all hak files, every impact row)
     module_nodes = {f["node"] for f in module_files}
     report = slim_report(report, module_nodes)   # the browser gets the module-focused view; the rest is in index.sqlite
+    report.pop("locstring_fields", None)          # every field is in reports/locstrings.csv
+    report.pop("portrait_rows", None)             # every row is in reports/portraits_missing.csv
     import nwn_update
+    add_found_elsewhere(issues, found_elsewhere_all(meta))
+    report["portrait_rules"] = 2         # 2: portrait_underscore is its own finding (1.5.13); a build needs it
+    try:
+        report["module_file"] = json.loads(meta.get("module_stamp") or "{}")   # the file read (Overview)
+    except ValueError:
+        report["module_file"] = {}
     report["toolkit"] = nwn_update.report_stamp()   # which version made this analysis (Overview; "analyse again" notice)
-    with open(os.path.join(out_dir, "report.json"), "w", encoding="utf-8") as fh:
-        json.dump(report, fh, ensure_ascii=False)
+    write_report(out_dir, report)        # beside, then moved into place: never a cut-off report
     # every library finding's full list of scripts lacking the include (report.json keeps LACKING_MAX of them): the
     # build audit compares whole lists, so a script the build breaks can't hide past the cut (a third adversarial pass)
     with open(os.path.join(out_dir, LACKING_FILE), "w", encoding="utf-8") as fh:
@@ -2974,8 +3300,7 @@ def run_analysis(out_dir, verbose=True):
         nwn_fixes.add_fixes(extra)
         report["issues"] += extra
         report["summary"]["issues"] = dict(Counter(i["severity"] for i in report["issues"]))
-        with open(os.path.join(out_dir, "report.json"), "w", encoding="utf-8") as fh:
-            json.dump(report, fh, ensure_ascii=False)
+        write_report(out_dir, report)
         write_csvs(out_dir, report, only=("issues.csv",))
     try:
         import nwn_catalog
@@ -3164,6 +3489,13 @@ def write_csvs(out_dir, r, only=None):
         # issues-only rewrite (after the catalogue adds its issues): `r` may be the slimmed report here, whose
         # impact rows no longer carry the full counts - building the other CSVs from it crashed (KeyError 'areas')
         return
+    if "locstring_fields" in r:
+        # every text field holding both a talk-table number and its own text, to work through in a GFF editor
+        w("locstrings.csv", r["locstring_fields"], ["file", "resref", "field", "strref", "same_as_talk_table", "text",
+                                                    "talk_table_text"])
+    if r.get("portrait_rows"):
+        # every portraits.2da row whose po_ pictures no hak, module, override or game has (the warning names six)
+        w("portraits_missing.csv", r["portrait_rows"], ["row", "base_resref", "pictures"])
     w("scripts.csv", r["scripts"], ["name", "role", "impact", "compiled", "lines", "summary", "description",
                                     "included_by", "includes"])
     items = [dict(it, locations=[l["where"] for l in it["locations"]]) for it in r["items"]]

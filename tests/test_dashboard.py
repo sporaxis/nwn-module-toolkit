@@ -460,6 +460,64 @@ def test_compare_moved_module(tmp):
           "st.analyses.filter(a => a.exists)" in html and "a.module_missing" in html)
 
 
+def test_dropped_connection_quiet():
+    """A browser closing a connection mid-answer (WinError 10053 on Windows) is not printed as a traceback - a
+    tester's console during an analysis - while any other error still is."""
+    srv = D._Server.__new__(D._Server)          # handle_error needs no socket
+    out = {}
+    for name, exc in (("dropped", ConnectionAbortedError(10053, "aborted by the software in your host machine")),
+                      ("reset", ConnectionResetError()), ("pipe", BrokenPipeError()), ("bug", ValueError("x"))):
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            try:
+                raise exc
+            except Exception:
+                srv.handle_error(None, ("127.0.0.1", 1))
+        out[name] = buf.getvalue()
+    h.check("dashboard: a dropped browser connection prints nothing; another error still prints its traceback",
+            not out["dropped"] and not out["reset"] and not out["pipe"] and "ValueError" in out["bug"],
+            {k: v[:80] for k, v in out.items()})
+    # the same through a real socket, so the check fails if the standard library stops routing errors to the hook:
+    # the client resets the connection (SO_LINGER 0) mid-answer, mid-upload and before any request line
+    import socket
+    import struct
+    import threading
+    import time
+
+    class H(D.Handler):
+        def do_GET(self):
+            if self.path == "/big":
+                return self._answer(lambda: D.Reply(200, b"x" * 20_000_000, "application/octet-stream"))
+            if self.path == "/upload":
+                return self._answer(lambda: self.rfile.read(10_000_000))
+            raise KeyError("a real bug outside _answer")
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        srv = D._Server(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        def reset(path, more=b""):
+            s_ = socket.create_connection(("127.0.0.1", port))
+            if path:
+                s_.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10000000\r\n\r\n".encode()
+                           + more)
+                time.sleep(0.2)
+            s_.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            s_.close()
+        try:
+            reset("/big"); reset("/upload", b"y" * 1000); reset(None)
+            time.sleep(0.5)
+            quiet = err.getvalue()
+            reset("/bug")
+            time.sleep(0.5)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    h.check("dashboard (real socket): resets mid-answer, mid-upload and before a request print nothing; a bug prints",
+            quiet == "" and "KeyError" in err.getvalue()[len(quiet):], err.getvalue()[-300:])
+
+
 def main():
     """Run every group of checks in a temporary folder; returns the exit code (tests/_harness.summary)."""
     a = "dashtest"
@@ -478,7 +536,8 @@ def main():
                              (test_read_only_index, (a, out, tmp)), (test_settings_copy, ()), (test_jobs_pruned, ()),
                              (test_icons, (out,)), (test_export, (a, out)), (test_graph_cache, (a, out)),
                              (test_compiled_code_order, (a,)), (test_quickscan_override_text, ()),
-                             (test_install_endpoints, (sv, a, out, tmp)), (test_compare_moved_module, (tmp,))):
+                             (test_install_endpoints, (sv, a, out, tmp)), (test_compare_moved_module, (tmp,)),
+                             (test_dropped_connection_quiet, ())):
                 h.run(fn, *args)
         finally:
             if sv:
